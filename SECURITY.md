@@ -289,3 +289,20 @@ For successful payment:
 balance = total amount - total successful payments
 
 Do not rely solely on a value supplied by the browser.
+
+---
+
+# Confirmed Security and Integrity Decisions
+
+- Student IDs and admission numbers are unique per school.
+- Invoice numbers, receipt numbers, payment references, and Paystack transaction references are globally unique.
+- The MVP currency is NGN and the application timezone is Africa/Lagos.
+- Paystack must never mark a payment successful based only on a browser redirect or client-side success response.
+- Webhook deliveries and server-side verification must be idempotent, with persistent webhook/idempotency records.
+- Successful payment finalization must allocate the payment across invoice items and must run in a database transaction with appropriate row locking.
+- Cross-school relationships must be checked through service-layer validation and authorization policies in addition to practical database constraints.
+- Receipt records must preserve immutable snapshots of the financial and student information presented when issued.
+- Failed receipt emails must be persisted and retryable/resendable by authorized staff.
+- Staff users belong to one school for the MVP. Platform-admin and shared-staff functionality is deferred, but the architecture must remain extensible.
+- Two-factor authentication is required for staff authentication. The exact mechanism, secret/recovery-code storage, and enrollment flow will be decided during authentication implementation.
+- Students should normally be marked inactive rather than deleted, and fee-structure changes must never alter existing invoice amounts.

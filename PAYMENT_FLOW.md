@@ -252,3 +252,18 @@ Refunds are primarily handled through Paystack.
 The application should record refund information where applicable.
 
 A complete custom refund-processing system is not required for the initial MVP.
+
+---
+
+# Confirmed Payment Architecture Decisions
+
+- The MVP currency is NGN and the application timezone is Africa/Lagos.
+- Paystack amounts must be converted and compared using the provider's minor-unit representation without floating-point arithmetic.
+- Paystack must never be allowed to mark a payment successful based only on a browser redirect, callback, or client-side success response.
+- Paystack webhook handling and server-side verification must be idempotent. Persist webhook delivery and idempotency state so duplicate deliveries and repeated verification are safe no-ops.
+- Payment finalization, allocation, invoice updates, and webhook processing must use database transactions and appropriate invoice/payment row locking to prevent duplicate processing and overpayment.
+- A payment may cover multiple invoice items. Every successful payment must be allocated to invoice items, with the allocation total equal to the verified payment amount and each allocation limited to the item's outstanding balance.
+- Automatic invoice generation must avoid duplicate active invoices for the same student, academic session, and term unless explicitly intended.
+- Receipt records must preserve an immutable snapshot of the financial and student information used when the receipt was issued. Later changes to student, enrollment, invoice, fee structure, or branding data must not alter an issued receipt.
+- Refund execution remains Paystack-managed. The application only records refund information associated with the original payment.
+- Receipt and notification email attempts must be persisted. Failed receipt emails must remain available for authorized retry/resend operations.

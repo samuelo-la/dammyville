@@ -305,3 +305,25 @@ Implement features in this order:
 21. Production deployment
 
 Do not implement all stages at once.
+
+---
+
+# Confirmed Architectural Decisions
+
+- Student IDs and admission numbers are unique per school.
+- Invoice numbers, receipt numbers, payment references, and Paystack transaction references are globally unique.
+- A payment may cover multiple invoice items. Implement and persist payment allocations for every successful payment.
+- Terms belong to a specific academic session.
+- Staff users belong to one school for the MVP. Do not build platform-admin or shared-staff functionality yet, but keep the architecture extensible.
+- Public lookup remains Student ID only; parent accounts are not required.
+- The MVP currency is NGN and the application timezone is Africa/Lagos.
+- Paystack must never mark a payment successful based only on a browser redirect or client-side success response.
+- Paystack webhook handling and server-side verification must be idempotent, using persistent webhook/idempotency records.
+- Financial updates must use database transactions and appropriate row locking to prevent duplicate processing and overpayment.
+- Receipt records must preserve immutable snapshots of the financial and student information used when issued.
+- Refund execution remains Paystack-managed; the application records refund information associated with the original payment.
+- Persist email-delivery records so failed receipt emails can be retried or resent later.
+- Two-factor authentication is required for staff authentication; the exact implementation is deferred to authentication work.
+- Use practical database constraints, plus service-layer validation and authorization policies for cross-school integrity. Do not make the schema unnecessarily dependent on large numbers of composite foreign keys.
+- Preserve historical financial records. Students should normally be marked inactive rather than deleted.
+- Fee structure changes must never alter existing invoice amounts.

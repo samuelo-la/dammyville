@@ -464,3 +464,64 @@ Payment
 8. Preserve historical invoice amounts.
 9. Prevent duplicate Paystack transaction processing.
 10. Keep internal numeric IDs separate from human-readable references.
+
+---
+
+# Confirmed Architectural Decisions
+
+## Identity and tenancy
+
+- Student IDs are unique per school.
+- Admission numbers are unique per school.
+- Invoice numbers, receipt numbers, payment references, and Paystack transaction references are globally unique.
+- Staff users belong to one school for the MVP.
+- Platform-admin and shared-staff functionality is not part of the MVP, but the architecture must remain extensible for it later.
+- Public student lookup remains Student ID only. Parent accounts are not required.
+- Cross-school relationships must be enforced through application/service-layer validation and authorization policies in addition to practical database constraints. The schema should not become unnecessarily dependent on large numbers of composite foreign keys.
+
+## Academic periods and currency
+
+- Every term belongs to one specific academic session and school.
+- The MVP currency is NGN.
+- The application timezone is Africa/Lagos.
+
+## Invoices and fee history
+
+- A student may technically have multiple invoices for the same academic session and term.
+- Automatic invoice generation must avoid duplicate active invoices unless the operation explicitly intends to create another invoice.
+- Fee structure changes must never alter existing invoice amounts or invoice items.
+- Students should normally be marked inactive rather than deleted.
+- Historical financial records must be preserved.
+
+## Payments and allocations
+
+- A payment may cover multiple invoice items.
+- Add a `payment_allocations` table. Every successful payment must have allocations whose total equals the payment amount.
+- Allocations must reference invoice items belonging to the payment's invoice and must not exceed item-level outstanding balances.
+- Financial updates must use database transactions and appropriate row locking to prevent duplicate processing and overpayment.
+
+## Webhooks, receipts, refunds, and email
+
+- Add persistent webhook/idempotency records so Paystack webhook delivery and server-side verification are idempotent.
+- Paystack must never mark a payment successful based only on a browser redirect or client-side success response.
+- Receipt records must preserve an immutable snapshot of the financial and student information used when the receipt was issued.
+- Refund execution remains Paystack-managed. The application only records refund information associated with the original payment.
+- Add persistent email-delivery records so failed receipt emails can be retried or resent later.
+
+## Additional persistent tables
+
+### payment_allocations
+
+Suggested fields: `id`, `payment_id`, `invoice_item_id`, `amount`, timestamps.
+
+### webhook_events
+
+Suggested fields: `id`, provider/event identifier or idempotency key, event name, Paystack reference, signature verification result, payload, processing status, processed timestamp, failure reason, timestamps.
+
+### email_deliveries
+
+Suggested fields: `id`, school/payment/receipt references, recipient email, email type, status, provider message ID, attempt count, last-attempted timestamp, sent timestamp, failure reason, timestamps.
+
+### refunds
+
+Suggested fields: `id`, `payment_id`, Paystack refund reference, amount, currency, status, refunded timestamp, metadata, timestamps.

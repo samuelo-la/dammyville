@@ -1326,3 +1326,26 @@ Recommended development order:
 
 Every major feature should be tested before moving to the next feature.
 
+---
+
+# Confirmed Architectural Decisions Before Migration
+
+- Student IDs are unique per school.
+- Admission numbers are unique per school.
+- Invoice numbers, receipt numbers, payment references, and Paystack transaction references are globally unique.
+- A student may technically have multiple invoices for the same academic session and term, but automatic invoice generation must avoid duplicate active invoices unless explicitly intended.
+- A payment may cover multiple invoice items. Successful payments must be represented through a `payment_allocations` table.
+- Terms belong to a specific academic session.
+- Staff users belong to one school for the MVP. Platform-admin and shared-staff functionality is deferred, while the architecture remains extensible.
+- Public student lookup remains Student ID only and parent accounts are not required.
+- The MVP currency is NGN and the application timezone is Africa/Lagos.
+- Paystack must never mark a payment successful based only on a browser redirect or success response.
+- Paystack webhook processing and server-side verification must be idempotent, with persistent webhook/idempotency records.
+- Financial updates must use database transactions and appropriate row locking to prevent duplicate processing and overpayment.
+- Receipt records must preserve an immutable snapshot of the financial and student information used when issued.
+- Refund execution remains Paystack-managed; the application only records refund information associated with the original payment.
+- Persistent email-delivery records are required so failed receipt emails can be retried or resent later.
+- Two-factor authentication is required for staff authentication; the exact implementation will be decided during authentication implementation.
+- Database constraints should be used where practical, while cross-school relationships are also enforced through application/service-layer validation and authorization policies. Avoid making the schema unnecessarily dependent on large numbers of composite foreign keys.
+- Historical financial records must be preserved. Students should normally be marked inactive rather than deleted.
+- Fee structure changes must never alter existing invoice amounts.
