@@ -1,5 +1,14 @@
 # Database Design
 
+## Single-school configuration
+
+The application runs as a single-school deployment. The authoritative school is
+identified by the `SCHOOL_ID` environment/configuration value and resolved by
+`SchoolContext`; runtime code must never select an active school by record order
+or by calling `School::first()`. The `schools` table and `school_id` integrity
+constraints remain in place to preserve historical data and relationship
+validation.
+
 ## Overview
 
 The application should be designed to support multiple schools in the future.

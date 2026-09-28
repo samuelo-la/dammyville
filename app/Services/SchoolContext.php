@@ -4,20 +4,31 @@ namespace App\Services;
 
 use App\Models\School;
 use App\Models\User;
-use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Validation\ValidationException;
+use LogicException;
 
 class SchoolContext
 {
-    public function schoolFor(User $user): School
+    public function currentSchool(): School
     {
-        if ($user->school_id === null) {
-            throw new AuthorizationException('The user is not assigned to a school.');
+        $schoolId = config('school.id');
+
+        if (! is_int($schoolId) && ! (is_string($schoolId) && ctype_digit($schoolId))) {
+            throw new LogicException('The SCHOOL_ID configuration must identify the active school.');
         }
 
-        return $user->school()->firstOrFail();
+        return School::query()->whereKey((int) $schoolId)->firstOrFail();
+    }
+
+    public function schoolFor(User $user): School
+    {
+        if ($user->school_id !== null) {
+            return $user->school()->firstOrFail();
+        }
+
+        return $this->currentSchool();
     }
 
     /**
