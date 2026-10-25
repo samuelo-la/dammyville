@@ -20,6 +20,8 @@ class FakePaymentGateway implements PaymentGateway
 
     private ?Closure $verificationObserver = null;
 
+    private ?Closure $initializationObserver = null;
+
     /**
      * @var array<string, PaymentVerificationResult>
      */
@@ -27,6 +29,10 @@ class FakePaymentGateway implements PaymentGateway
 
     public function initialize(PaymentInitializationRequest $request): PaymentInitializationResult
     {
+        if ($this->initializationObserver !== null) {
+            ($this->initializationObserver)($request);
+        }
+
         if ($this->nextInitializationException !== null) {
             $exception = $this->nextInitializationException;
             $this->nextInitializationException = null;
@@ -99,5 +105,10 @@ class FakePaymentGateway implements PaymentGateway
     public function observeVerification(Closure $observer): void
     {
         $this->verificationObserver = $observer;
+    }
+
+    public function observeInitialization(Closure $observer): void
+    {
+        $this->initializationObserver = $observer;
     }
 }

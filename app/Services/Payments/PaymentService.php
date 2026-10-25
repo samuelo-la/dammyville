@@ -8,6 +8,7 @@ use App\Models\Payment;
 use App\Models\PaymentAllocation;
 use App\Models\User;
 use App\Payments\PaymentInitializationRequest;
+use App\Payments\PaymentInitializationResult;
 use App\Payments\PaymentRetryHandle;
 use App\Payments\PaymentVerificationRequest;
 use App\Payments\PaymentVerificationResult;
@@ -18,6 +19,7 @@ use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use LogicException;
 use Throwable;
 
 class PaymentService
@@ -29,6 +31,12 @@ class PaymentService
 
     public function initialize(User $user, Invoice $invoice, array $attributes, ?PaymentRetryHandle $retryHandle = null): Payment
     {
+        $transactionLevel = DB::transactionLevel();
+
+        if ($transactionLevel > 0) {
+            throw new LogicException('Payment initialization cannot run inside an existing database transaction.');
+        }
+
         $school = $this->schoolContext->currentSchool();
         $this->assertUserBelongsToSchool($user, $school->id);
 
@@ -53,6 +61,22 @@ class PaymentService
                     throw ValidationException::withMessages([
                         'amount' => 'The payment amount cannot exceed the invoice balance.',
                     ]);
+                }
+
+                $hasIndeterminateAttempt = Payment::query()
+                    ->where('invoice_id', $lockedInvoice->id)
+                    ->where('school_id', $school->id)
+                    ->where('status', 'PENDING')
+                    ->lockForUpdate()
+                    ->get()
+                    ->contains(function (Payment $existingPayment): bool {
+                        return ($existingPayment->metadata['initialization_state'] ?? null) === 'INDETERMINATE';
+                    });
+
+                if ($hasIndeterminateAttempt) {
+                    throw new PaymentGatewayException(
+                        'Payment initialization requires explicit provider reconciliation before creating another attempt.',
+                    );
                 }
 
                 $existing = $retryHandle === null
@@ -150,14 +174,30 @@ class PaymentService
                 'NGN',
             ));
         } catch (Throwable $exception) {
-            $this->markInitializationIndeterminate($payment->id);
-
-            throw $exception instanceof PaymentGatewayException
-                ? $exception
-                : new PaymentGatewayException('Payment initialization outcome is indeterminate.', 0, $exception);
+            $this->throwIndeterminateOutcome(
+                $payment,
+                'Payment initialization outcome is indeterminate.',
+                $exception,
+            );
         }
 
-        if (! $result->successful) {
+        if (! $this->isValidInitializationResult($result)) {
+            $this->throwIndeterminateOutcome(
+                $payment,
+                'The payment provider returned an invalid initialization result.',
+            );
+        }
+
+        if ($result->status === PaymentInitializationResult::INDETERMINATE) {
+            $this->throwIndeterminateOutcome(
+                $payment,
+                'Payment initialization requires explicit provider reconciliation before retrying.',
+                null,
+                $result->providerReference,
+            );
+        }
+
+        if ($result->status === PaymentInitializationResult::DEFINITIVE_FAILURE) {
             return DB::transaction(function () use ($payment): Payment {
                 $lockedPayment = Payment::query()->whereKey($payment->id)->lockForUpdate()->firstOrFail();
                 $lockedPayment->status = 'FAILED';
@@ -168,13 +208,14 @@ class PaymentService
         }
 
         if (
-            $result->providerReference === null
+            $result->status !== PaymentInitializationResult::SUCCESSFUL
             || $result->amountCents !== $amountCents
             || strtoupper($result->currency) !== 'NGN'
         ) {
-            $this->markInitializationIndeterminate($payment->id);
-
-            throw new PaymentGatewayException('The payment provider returned an invalid initialization result.');
+            $this->throwIndeterminateOutcome(
+                $payment,
+                'The payment provider returned an invalid initialization result.',
+            );
         }
 
         try {
@@ -191,9 +232,11 @@ class PaymentService
                 return $lockedPayment->refresh();
             });
         } catch (QueryException $exception) {
-            $this->markInitializationIndeterminate($payment->id);
-
-            throw new PaymentGatewayException('The payment provider reference could not be stored safely.', 0, $exception);
+            $this->throwIndeterminateOutcome(
+                $payment,
+                'The payment provider reference could not be stored safely.',
+                $exception,
+            );
         }
     }
 
@@ -261,7 +304,13 @@ class PaymentService
                 'NGN',
             ));
         } catch (Throwable) {
-            return DB::transaction(function () use ($paymentReference, $school): Payment {
+            return DB::transaction(function () use ($paymentReference, $school, $invoice): Payment {
+                Invoice::query()
+                    ->whereKey($invoice->id)
+                    ->where('school_id', $school->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
                 $lockedPayment = Payment::query()
                     ->where('school_id', $school->id)
                     ->where('payment_reference', $paymentReference)
@@ -276,7 +325,13 @@ class PaymentService
             });
         }
 
-        return DB::transaction(function () use ($user, $paymentReference, $school, $result, $providerReference, $expectedAmountCents): Payment {
+        return DB::transaction(function () use ($user, $paymentReference, $school, $result, $providerReference, $expectedAmountCents, $invoice): Payment {
+            $lockedInvoice = Invoice::query()
+                ->whereKey($invoice->id)
+                ->where('school_id', $school->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
             $lockedPayment = Payment::query()
                 ->where('school_id', $school->id)
                 ->where('payment_reference', $paymentReference)
@@ -326,11 +381,6 @@ class PaymentService
                 return $lockedPayment->refresh();
             }
 
-            $lockedInvoice = Invoice::query()
-                ->whereKey($lockedPayment->invoice_id)
-                ->where('school_id', $school->id)
-                ->lockForUpdate()
-                ->firstOrFail();
             $lockedInvoice->load(['student', 'studentEnrollment']);
             $items = $lockedInvoice->items()->lockForUpdate()->orderBy('id')->get();
             $lockedInvoice->setRelation('items', $items);
@@ -562,16 +612,63 @@ class PaymentService
         return 'IDEMP-'.strtoupper(Str::uuid()->toString());
     }
 
-    private function markInitializationIndeterminate(int $paymentId): void
+    private function markInitializationIndeterminate(int $paymentId, ?string $providerReference = null): void
     {
-        DB::transaction(function () use ($paymentId): void {
+        DB::transaction(function () use ($paymentId, $providerReference): void {
             $payment = Payment::query()->whereKey($paymentId)->lockForUpdate()->firstOrFail();
             $metadata = is_array($payment->metadata) ? $payment->metadata : [];
             $metadata['initialization_state'] = 'INDETERMINATE';
             $metadata['initialization_attempts'] = ((int) ($metadata['initialization_attempts'] ?? 0)) + 1;
+
+            if ($providerReference !== null) {
+                $metadata['initialization_provider_reference'] = $providerReference;
+            }
+
             $payment->metadata = $metadata;
             $payment->save();
         });
+    }
+
+    private function throwIndeterminateOutcome(
+        Payment $payment,
+        string $message,
+        ?Throwable $providerException = null,
+        ?string $providerReference = null,
+    ): never {
+        try {
+            $this->markInitializationIndeterminate($payment->id, $providerReference);
+        } catch (Throwable $markerException) {
+            throw new PaymentGatewayException(
+                'Payment initialization outcome is indeterminate and could not be recorded locally.',
+                0,
+                $providerException,
+                $markerException,
+            );
+        }
+
+        throw new PaymentGatewayException($message, 0, $providerException);
+    }
+
+    private function isValidInitializationResult(PaymentInitializationResult $result): bool
+    {
+        if (! in_array($result->status, [
+            PaymentInitializationResult::SUCCESSFUL,
+            PaymentInitializationResult::DEFINITIVE_FAILURE,
+            PaymentInitializationResult::INDETERMINATE,
+        ], true)
+            || strtoupper($result->currency) !== 'NGN'
+            || $result->amountCents < 0
+            || ($result->message !== null && ! is_string($result->message))) {
+            return false;
+        }
+
+        if ($result->status === PaymentInitializationResult::SUCCESSFUL) {
+            return is_string($result->providerReference)
+                && $result->providerReference !== ''
+                && $result->amountCents > 0;
+        }
+
+        return $result->providerReference === null || $result->status === PaymentInitializationResult::INDETERMINATE;
     }
 
     private function markVerificationRetryable(Payment $payment): void

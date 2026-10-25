@@ -13,20 +13,31 @@ deferred to a later phase.
 Initialization creates a durable local `PENDING` payment before calling the
 provider. The provider call is outside the database transaction because an
 external provider operation cannot be rolled back by a local database
-rollback. Provider exceptions and indeterminate results leave the payment
-pending with `INDETERMINATE` metadata for reconciliation; they never change
-invoice balances. The service refuses to invoke provider initialization again
-for an indeterminate attempt. A future provider adapter may use the stable
-local payment reference and idempotency key only where the provider documents
-matching idempotency semantics. No provider lookup or reconciliation job exists
-in Phase 3A, so these attempts require explicit future reconciliation rather
-than blind retry.
+rollback. The provider-neutral result distinguishes a successful
+initialization, a definitive rejection that confirms no transaction was
+created, and an indeterminate outcome where transaction creation cannot be
+ruled out. Only a definitive rejection changes the payment to `FAILED`.
+Provider exceptions and indeterminate results leave the payment pending with
+`INDETERMINATE` metadata for reconciliation; an optional unconfirmed
+provider reference is retained only as reconciliation metadata and is not
+treated as verified. The service refuses to invoke provider initialization
+again for an indeterminate attempt. A future provider adapter may use the
+stable local payment reference and idempotency key only where the provider
+documents matching idempotency semantics. No provider lookup or reconciliation
+job exists in Phase 3A, so these attempts require explicit future
+reconciliation rather than blind retry.
 
-Verification reads the current attempt before calling the gateway without
-holding database locks. It then locks the payment, invoice, and invoice items
-and reloads them before applying a successful result. If persisted identity or
-status changed while the provider call was in flight, the stale result is
-rejected or treated as already terminal; invoice balances are not changed.
+Initialization rejects caller-owned database transactions before creating a
+payment or calling a provider. The payment test harness rolls back
+`RefreshDatabase`'s baseline isolation transaction before each test so this
+strict production guard needs no PHPUnit-specific exemption. Verification
+reads the current attempt before calling the gateway without holding database
+locks. Its transaction paths acquire the invoice lock before the payment lock,
+then lock invoice items before applying a successful result. If persisted
+identity or status changed while the provider call was in flight, the stale
+result is rejected or treated as already terminal; invoice balances are not
+changed. Multi-worker deadlock and concurrency behavior still require testing
+with real concurrent database connections.
 
 The server generates a stable opaque `idempotency_key` for each new payment
 attempt and persists it. Retries use an internal, server-issued
