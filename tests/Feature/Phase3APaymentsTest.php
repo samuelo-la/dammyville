@@ -639,6 +639,22 @@ it('applies a successful payment deterministically and idempotently', function (
         ->and($student->fresh()->payments)->toHaveCount(1);
 });
 
+it('does not downgrade a successful payment after a conflicting provider result', function () {
+    [, $staff, , $invoice] = phase3Context('P3Z');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '25.50']);
+    $service->verify($staff, $payment->payment_reference);
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->setVerificationResult($payment->provider_reference, PaymentVerificationResult::failed());
+
+    $repeated = $service->verify($staff, $payment->payment_reference);
+
+    expect($repeated->status)->toBe('SUCCESSFUL')
+        ->and($invoice->fresh()->amount_paid)->toBe('25.50')
+        ->and($payment->fresh()->allocations)->toHaveCount(1);
+});
+
 it('calls the provider without an open database transaction', function () {
     [, $staff, , $invoice] = phase3Context('P3V');
     $service = phase3PaymentService();
@@ -655,6 +671,32 @@ it('calls the provider without an open database transaction', function () {
 
     expect($transactionLevel)->toBe($baselineTransactionLevel)
         ->and($verified->status)->toBe('SUCCESSFUL');
+});
+
+it('rejects verification inside a caller-owned transaction before contacting the gateway', function () {
+    [, $staff, , $invoice] = phase3Context('P3X');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '25.50']);
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $called = false;
+    $gateway->observeVerification(function () use (&$called): void {
+        $called = true;
+    });
+
+    DB::beginTransaction();
+
+    try {
+        expect(fn () => $service->verify($staff, $payment->payment_reference))
+            ->toThrow(LogicException::class);
+    } finally {
+        DB::rollBack();
+    }
+
+    expect($called)->toBeFalse()
+        ->and($payment->fresh()->status)->toBe('PENDING')
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00')
+        ->and($payment->fresh()->allocations)->toHaveCount(0);
 });
 
 it('does not apply a provider result when persisted payment state changes during verification', function () {
@@ -674,6 +716,33 @@ it('does not apply a provider result when persisted payment state changes during
 
     expect($payment->fresh()->status)->toBe('PENDING')
         ->and($invoice->fresh()->amount_paid)->toBe('0.00')
+        ->and($payment->fresh()->allocations)->toHaveCount(0);
+});
+
+it('does not finalize a payment after its invoice relationship changes during verification', function () {
+    [, $staff, , $invoice] = phase3Context('P3Y');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '25.50']);
+    $otherInvoice = $invoice->replicate();
+    $otherInvoice->invoice_number = 'INV-OTHER-P3Y';
+    $otherInvoice->save();
+    $otherItem = $invoice->items->first()->replicate();
+    $otherItem->invoice_id = $otherInvoice->id;
+    $otherItem->save();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->observeVerification(function () use ($payment, $otherInvoice): void {
+        $changedPayment = $payment->fresh();
+        $changedPayment->invoice_id = $otherInvoice->id;
+        $changedPayment->save();
+    });
+
+    expect(fn () => $service->verify($staff, $payment->payment_reference))
+        ->toThrow(ValidationException::class);
+
+    expect($payment->fresh()->status)->toBe('PENDING')
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00')
+        ->and($otherInvoice->fresh()->amount_paid)->toBe('0.00')
         ->and($payment->fresh()->allocations)->toHaveCount(0);
 });
 

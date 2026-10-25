@@ -265,6 +265,10 @@ class PaymentService
 
     public function verify(User $user, string $paymentReference): Payment
     {
+        if (DB::transactionLevel() > 0) {
+            throw new LogicException('Payment verification cannot run inside an existing database transaction.');
+        }
+
         $school = $this->schoolContext->currentSchool();
         $this->assertUserBelongsToSchool($user, $school->id);
 
@@ -343,7 +347,9 @@ class PaymentService
             }
 
             if (
-                $lockedPayment->provider_reference !== $providerReference
+                $lockedPayment->invoice_id !== $lockedInvoice->id
+                || $lockedPayment->student_id !== $lockedInvoice->student_id
+                || $lockedPayment->provider_reference !== $providerReference
                 || $this->toCents((string) $lockedPayment->amount) !== $expectedAmountCents
                 || $lockedPayment->currency !== 'NGN'
                 || ! $this->isValidProviderReference($lockedPayment->provider_reference)
@@ -385,12 +391,6 @@ class PaymentService
             $items = $lockedInvoice->items()->lockForUpdate()->orderBy('id')->get();
             $lockedInvoice->setRelation('items', $items);
             $this->validateInvoice($lockedInvoice, $school->id);
-
-            if ($lockedPayment->student_id !== $lockedInvoice->student_id) {
-                throw ValidationException::withMessages([
-                    'payment' => 'The payment relationship is invalid.',
-                ]);
-            }
 
             $this->applySuccessfulPayment($user, $lockedPayment, $lockedInvoice, $items);
 
