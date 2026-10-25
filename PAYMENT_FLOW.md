@@ -21,11 +21,25 @@ Provider exceptions and indeterminate results leave the payment pending with
 `INDETERMINATE` metadata for reconciliation; an optional unconfirmed
 provider reference is retained only as reconciliation metadata and is not
 treated as verified. The service refuses to invoke provider initialization
-again for an indeterminate attempt. A future provider adapter may use the
+again for an indeterminate attempt. A provider-neutral reconciliation operation
+may inspect that existing attempt using its local payment reference and an
+optional provider reference; it never creates a new provider transaction.
+Successful reconciliation still requires a validated provider result before
+the existing invoice allocation path is used. Definitive provider failure may
+mark the pending attempt failed, while unavailable, malformed, or indeterminate
+results remain pending with reconciliation metadata. A definitive failure must include a non-empty provider reference and an
+evidence object created only by the trusted gateway adapter after it validates
+authoritative provider response data bound to that reference; copying the local
+payment reference, arbitrary strings, or returning a null provider reference is
+not sufficient. The application enforces the evidence object and correlation
+boundary but cannot independently prove provider authenticity. A future
+provider adapter must establish that evidence from its provider lookup before
+returning a definitive failure, and must return `INDETERMINATE` when it cannot.
+A future provider adapter may use the
 stable local payment reference and idempotency key only where the provider
-documents matching idempotency semantics. No provider lookup or reconciliation
-job exists in Phase 3A, so these attempts require explicit future
-reconciliation rather than blind retry.
+documents matching idempotency semantics. No scheduled reconciliation job,
+webhook, or real provider adapter exists yet; reconciliation is an explicit
+provider-neutral service operation and must not be used as a blind retry.
 
 Initialization rejects caller-owned database transactions before creating a
 payment or calling a provider. The payment test harness rolls back

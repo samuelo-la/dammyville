@@ -9,6 +9,9 @@ use App\Models\PaymentAllocation;
 use App\Models\User;
 use App\Payments\PaymentInitializationRequest;
 use App\Payments\PaymentInitializationResult;
+use App\Payments\PaymentReconciliationEvidence;
+use App\Payments\PaymentReconciliationRequest;
+use App\Payments\PaymentReconciliationResult;
 use App\Payments\PaymentRetryHandle;
 use App\Payments\PaymentVerificationRequest;
 use App\Payments\PaymentVerificationResult;
@@ -277,7 +280,7 @@ class PaymentService
             ->where('payment_reference', $paymentReference)
             ->firstOrFail();
 
-        if ($payment->status === 'SUCCESSFUL') {
+        if ($this->isTerminalPayment($payment)) {
             return $payment;
         }
 
@@ -329,27 +332,180 @@ class PaymentService
             });
         }
 
-        return DB::transaction(function () use ($user, $paymentReference, $school, $result, $providerReference, $expectedAmountCents, $invoice): Payment {
+        return $this->finalizeVerifiedResult(
+            $user,
+            $paymentReference,
+            $school->id,
+            $result,
+            $providerReference,
+            $expectedAmountCents,
+            $invoice->id,
+        );
+    }
+
+    public function reconcile(User $user, string $paymentReference): Payment
+    {
+        if (DB::transactionLevel() > 0) {
+            throw new LogicException('Payment reconciliation cannot run inside an existing database transaction.');
+        }
+
+        $school = $this->schoolContext->currentSchool();
+        $this->assertUserBelongsToSchool($user, $school->id);
+
+        $payment = Payment::query()
+            ->where('school_id', $school->id)
+            ->where('payment_reference', $paymentReference)
+            ->firstOrFail();
+
+        if ($this->isTerminalPayment($payment)) {
+            return $payment;
+        }
+
+        $invoice = Invoice::query()
+            ->whereKey($payment->invoice_id)
+            ->where('school_id', $school->id)
+            ->firstOrFail();
+        $invoice->load(['student', 'studentEnrollment', 'items']);
+        $this->validateInvoice($invoice, $school->id);
+
+        $providerReference = $payment->provider_reference
+            ?? ($payment->metadata['initialization_provider_reference'] ?? null);
+
+        if ($providerReference !== null && ! $this->isValidProviderReference($providerReference)) {
+            throw ValidationException::withMessages([
+                'payment' => 'The payment relationship is invalid.',
+            ]);
+        }
+
+        $expectedAmountCents = $this->toCents((string) $payment->amount);
+
+        try {
+            $result = $this->gateway->reconcile(new PaymentReconciliationRequest(
+                $payment->payment_reference,
+                $providerReference,
+                $expectedAmountCents,
+                'NGN',
+            ));
+        } catch (Throwable) {
+            return DB::transaction(function () use ($paymentReference, $school, $invoice): Payment {
+                Invoice::query()
+                    ->whereKey($invoice->id)
+                    ->where('school_id', $school->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                $lockedPayment = Payment::query()
+                    ->where('school_id', $school->id)
+                    ->where('payment_reference', $paymentReference)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                if ($lockedPayment->status !== 'SUCCESSFUL') {
+                    $this->markReconciliationIndeterminate($lockedPayment);
+                }
+
+                return $lockedPayment->refresh();
+            });
+        }
+
+        if (! $this->isValidReconciliationResult($result)
+            || ! $this->isCorrelatedReconciliationResult($result, $paymentReference, $providerReference)) {
+            return $this->markReconciliationIndeterminateByPayment(
+                $paymentReference,
+                $school->id,
+                $invoice->id,
+                $result->providerReference,
+            );
+        }
+
+        if ($result->status === PaymentReconciliationResult::INDETERMINATE) {
+            return $this->markReconciliationIndeterminateByPayment(
+                $paymentReference,
+                $school->id,
+                $invoice->id,
+                $result->providerReference,
+            );
+        }
+
+        if ($result->status === PaymentReconciliationResult::DEFINITIVE_FAILURE) {
+            return DB::transaction(function () use ($paymentReference, $school, $invoice): Payment {
+                Invoice::query()
+                    ->whereKey($invoice->id)
+                    ->where('school_id', $school->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                $lockedPayment = Payment::query()
+                    ->where('school_id', $school->id)
+                    ->where('payment_reference', $paymentReference)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                if (! $this->isTerminalPayment($lockedPayment)) {
+                    $lockedPayment->status = 'FAILED';
+                    $lockedPayment->metadata = array_merge(
+                        is_array($lockedPayment->metadata) ? $lockedPayment->metadata : [],
+                        ['reconciliation_state' => 'DEFINITIVE_FAILURE'],
+                    );
+                    $lockedPayment->save();
+                }
+
+                return $lockedPayment->refresh();
+            });
+        }
+
+        return $this->finalizeVerifiedResult(
+            $user,
+            $paymentReference,
+            $school->id,
+            PaymentVerificationResult::successful(
+                (string) $result->providerReference,
+                $result->amountCents,
+                $result->currency,
+            ),
+            $providerReference,
+            $expectedAmountCents,
+            $invoice->id,
+        );
+    }
+
+    private function finalizeVerifiedResult(
+        User $user,
+        string $paymentReference,
+        int $schoolId,
+        PaymentVerificationResult $result,
+        ?string $providerReference,
+        int $expectedAmountCents,
+        int $invoiceId,
+    ): Payment {
+        return DB::transaction(function () use ($user, $paymentReference, $schoolId, $result, $providerReference, $expectedAmountCents, $invoiceId): Payment {
             $lockedInvoice = Invoice::query()
-                ->whereKey($invoice->id)
-                ->where('school_id', $school->id)
+                ->whereKey($invoiceId)
+                ->where('school_id', $schoolId)
                 ->lockForUpdate()
                 ->firstOrFail();
 
             $lockedPayment = Payment::query()
-                ->where('school_id', $school->id)
+                ->where('school_id', $schoolId)
                 ->where('payment_reference', $paymentReference)
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            if ($lockedPayment->status === 'SUCCESSFUL') {
+            if ($this->isTerminalPayment($lockedPayment)) {
                 return $lockedPayment;
+            }
+
+            $expectedProviderReference = $providerReference ?? $result->providerReference;
+
+            if ($lockedPayment->provider_reference === null && $expectedProviderReference !== null) {
+                $lockedPayment->provider_reference = $expectedProviderReference;
+                $lockedPayment->save();
             }
 
             if (
                 $lockedPayment->invoice_id !== $lockedInvoice->id
                 || $lockedPayment->student_id !== $lockedInvoice->student_id
-                || $lockedPayment->provider_reference !== $providerReference
+                || $lockedPayment->provider_reference !== $expectedProviderReference
                 || $this->toCents((string) $lockedPayment->amount) !== $expectedAmountCents
                 || $lockedPayment->currency !== 'NGN'
                 || ! $this->isValidProviderReference($lockedPayment->provider_reference)
@@ -390,7 +546,7 @@ class PaymentService
             $lockedInvoice->load(['student', 'studentEnrollment']);
             $items = $lockedInvoice->items()->lockForUpdate()->orderBy('id')->get();
             $lockedInvoice->setRelation('items', $items);
-            $this->validateInvoice($lockedInvoice, $school->id);
+            $this->validateInvoice($lockedInvoice, $schoolId);
 
             $this->applySuccessfulPayment($user, $lockedPayment, $lockedInvoice, $items);
 
@@ -677,6 +833,108 @@ class PaymentService
         $metadata['verification_state'] = 'RETRYABLE_ERROR';
         $payment->metadata = $metadata;
         $payment->save();
+    }
+
+    private function markReconciliationIndeterminate(Payment $payment, ?string $providerReference = null): void
+    {
+        $metadata = is_array($payment->metadata) ? $payment->metadata : [];
+        $metadata['reconciliation_state'] = 'INDETERMINATE';
+
+        if ($providerReference !== null) {
+            $metadata['reconciliation_provider_reference'] = $providerReference;
+        }
+
+        $payment->metadata = $metadata;
+        $payment->save();
+    }
+
+    private function markReconciliationIndeterminateByPayment(
+        string $paymentReference,
+        int $schoolId,
+        int $invoiceId,
+        ?string $providerReference = null,
+    ): Payment {
+        return DB::transaction(function () use ($paymentReference, $schoolId, $invoiceId, $providerReference): Payment {
+            Invoice::query()
+                ->whereKey($invoiceId)
+                ->where('school_id', $schoolId)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $lockedPayment = Payment::query()
+                ->where('school_id', $schoolId)
+                ->where('payment_reference', $paymentReference)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($lockedPayment->status !== 'SUCCESSFUL') {
+                $this->markReconciliationIndeterminate($lockedPayment, $providerReference);
+            }
+
+            return $lockedPayment->refresh();
+        });
+    }
+
+    private function isValidReconciliationResult(PaymentReconciliationResult $result): bool
+    {
+        if (! in_array($result->status, [
+            PaymentReconciliationResult::SUCCESSFUL,
+            PaymentReconciliationResult::DEFINITIVE_FAILURE,
+            PaymentReconciliationResult::INDETERMINATE,
+        ], true)
+            || strtoupper($result->currency) !== 'NGN'
+            || $result->amountCents < 0
+            || ($result->message !== null && ! is_string($result->message))) {
+            return false;
+        }
+
+        if ($result->status === PaymentReconciliationResult::SUCCESSFUL) {
+            return is_string($result->providerReference)
+                && $result->providerReference !== ''
+                && $result->amountCents > 0;
+        }
+
+        if ($result->status === PaymentReconciliationResult::DEFINITIVE_FAILURE) {
+            return $result->providerReference !== null
+                && $result->failureEvidence instanceof PaymentReconciliationEvidence
+                && $result->failureEvidence->providerReference === $result->providerReference
+                && $result->failureEvidence->evidenceReference !== '';
+        }
+
+        return $result->providerReference === null || $result->status === PaymentReconciliationResult::INDETERMINATE;
+    }
+
+    private function isCorrelatedReconciliationResult(
+        PaymentReconciliationResult $result,
+        string $paymentReference,
+        ?string $providerReference,
+    ): bool {
+        if ($result->paymentReference !== $paymentReference) {
+            return false;
+        }
+
+        return $result->status !== PaymentReconciliationResult::DEFINITIVE_FAILURE
+            || (
+                $result->providerReference !== null
+                && $result->providerReference === $providerReference
+                && $result->failureEvidence instanceof PaymentReconciliationEvidence
+                && $result->failureEvidence->providerReference === $providerReference
+                && $result->failureEvidence->evidenceReference !== ''
+            );
+    }
+
+    private function isTerminalPayment(Payment $payment): bool
+    {
+        if ($payment->status === 'SUCCESSFUL') {
+            return true;
+        }
+
+        if ($payment->status !== 'FAILED' || ! is_array($payment->metadata)) {
+            return false;
+        }
+
+        return ($payment->metadata['initialization_state'] ?? null) === 'DEFINITIVE_FAILURE'
+            || ($payment->metadata['reconciliation_state'] ?? null) === 'DEFINITIVE_FAILURE';
     }
 
     private function isValidVerificationResult(PaymentVerificationResult $result): bool

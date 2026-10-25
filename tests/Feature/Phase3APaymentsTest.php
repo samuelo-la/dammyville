@@ -6,6 +6,8 @@ use App\Models\School;
 use App\Models\User;
 use App\Payments\PaymentInitializationRequest;
 use App\Payments\PaymentInitializationResult;
+use App\Payments\PaymentReconciliationEvidence;
+use App\Payments\PaymentReconciliationResult;
 use App\Payments\PaymentRetryHandle;
 use App\Payments\PaymentVerificationResult;
 use App\Services\AcademicSessionService;
@@ -196,6 +198,329 @@ it('leaves explicit indeterminate initialization unresolved and refuses retry', 
         ['amount' => '10.00'],
         $service->issueRetryHandle($staff, $invoice, $pending),
     ))->toThrow(PaymentGatewayException::class);
+});
+
+it('reconciles an indeterminate initialization into one successful payment', function () {
+    [, $staff, , $invoice] = phase3Context('P3R');
+    $service = phase3PaymentService();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueInitializationResult(PaymentInitializationResult::indeterminate(
+        'The provider outcome could not be confirmed.',
+        'FAKE-RECONCILE-001',
+    ));
+
+    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '25.00']))
+        ->toThrow(PaymentGatewayException::class);
+
+    $payment = Payment::query()->where('invoice_id', $invoice->id)->firstOrFail();
+    $gateway->queueReconciliationResult(PaymentReconciliationResult::successful(
+        $payment->payment_reference,
+        'FAKE-RECONCILE-001',
+        2500,
+        'NGN',
+    ));
+
+    $reconciled = $service->reconcile($staff, $payment->payment_reference);
+
+    expect($reconciled->status)->toBe('SUCCESSFUL')
+        ->and($invoice->fresh()->amount_paid)->toBe('25.00')
+        ->and($payment->fresh()->allocations)->toHaveCount(1);
+});
+
+it('marks an indeterminate initialization failed only after definitive reconciliation failure', function () {
+    [, $staff, , $invoice] = phase3Context('P3S');
+    $service = phase3PaymentService();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueInitializationResult(PaymentInitializationResult::indeterminate(
+        'provider timeout',
+        'FAKE-RECONCILE-FAILURE-001',
+    ));
+
+    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '10.00']))
+        ->toThrow(PaymentGatewayException::class);
+
+    $payment = Payment::query()->where('invoice_id', $invoice->id)->firstOrFail();
+    $gateway->queueReconciliationResult(PaymentReconciliationResult::definitiveFailure(
+        $payment->payment_reference,
+        'FAKE-RECONCILE-FAILURE-001',
+        PaymentReconciliationEvidence::fromValidatedProviderResponse(
+            'FAKE-RECONCILE-FAILURE-001',
+            'FAKE-EVIDENCE-001',
+        ),
+        'No provider transaction exists.',
+    ));
+
+    $reconciled = $service->reconcile($staff, $payment->payment_reference);
+
+    expect($reconciled->status)->toBe('FAILED')
+        ->and($reconciled->metadata['reconciliation_state'])->toBe('DEFINITIVE_FAILURE')
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00')
+        ->and($payment->fresh()->allocations)->toHaveCount(0);
+});
+
+it('does not reverse a definitive reconciliation failure with a later success', function () {
+    [, $staff, , $invoice] = phase3Context('P3S2');
+    $service = phase3PaymentService();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueInitializationResult(PaymentInitializationResult::indeterminate(
+        'provider timeout',
+        'FAKE-RECONCILE-FAILURE-002',
+    ));
+
+    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '10.00']))
+        ->toThrow(PaymentGatewayException::class);
+
+    $payment = Payment::query()->where('invoice_id', $invoice->id)->firstOrFail();
+    $providerReference = 'FAKE-RECONCILE-FAILURE-002';
+    $gateway->queueReconciliationResult(PaymentReconciliationResult::definitiveFailure(
+        $payment->payment_reference,
+        $providerReference,
+        PaymentReconciliationEvidence::fromValidatedProviderResponse($providerReference, 'FAKE-EVIDENCE-002'),
+        'No provider transaction exists.',
+    ));
+
+    $failed = $service->reconcile($staff, $payment->payment_reference);
+    $reconciliationCalls = 0;
+    $gateway->observeReconciliation(function () use (&$reconciliationCalls): void {
+        $reconciliationCalls++;
+    });
+    $gateway->queueReconciliationResult(PaymentReconciliationResult::successful(
+        $payment->payment_reference,
+        'FAKE-LATE-SUCCESS',
+        1000,
+        'NGN',
+    ));
+
+    $repeated = $service->reconcile($staff, $payment->payment_reference);
+
+    expect($failed->status)->toBe('FAILED')
+        ->and($repeated->status)->toBe('FAILED')
+        ->and($reconciliationCalls)->toBe(0)
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00')
+        ->and($invoice->fresh()->status)->toBe('UNPAID')
+        ->and($payment->fresh()->allocations)->toHaveCount(0);
+});
+
+it('keeps a payment pending when definitive reconciliation failure is not correlated', function () {
+    [, $staff, , $invoice] = phase3Context('P3S3');
+    $service = phase3PaymentService();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueInitializationResult(PaymentInitializationResult::indeterminate('provider timeout'));
+
+    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '10.00']))
+        ->toThrow(PaymentGatewayException::class);
+
+    $payment = Payment::query()->where('invoice_id', $invoice->id)->firstOrFail();
+    $gateway->queueReconciliationResult(PaymentReconciliationResult::definitiveFailure(
+        $payment->payment_reference,
+        'FAKE-WRONG-REFERENCE',
+        PaymentReconciliationEvidence::fromValidatedProviderResponse('FAKE-WRONG-REFERENCE', 'FAKE-EVIDENCE-003'),
+        'No provider transaction exists.',
+    ));
+
+    $reconciled = $service->reconcile($staff, $payment->payment_reference);
+
+    expect($reconciled->status)->toBe('PENDING')
+        ->and($reconciled->metadata['reconciliation_state'])->toBe('INDETERMINATE')
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00')
+        ->and($payment->fresh()->allocations)->toHaveCount(0);
+});
+
+it('keeps an indeterminate payment pending when reconciliation is unavailable', function () {
+    [, $staff, , $invoice] = phase3Context('P3T');
+    $service = phase3PaymentService();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueInitializationResult(PaymentInitializationResult::indeterminate('provider timeout'));
+
+    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '10.00']))
+        ->toThrow(PaymentGatewayException::class);
+
+    $payment = Payment::query()->where('invoice_id', $invoice->id)->firstOrFail();
+    $gateway->queueReconciliationException(new RuntimeException('provider unavailable'));
+
+    $reconciled = $service->reconcile($staff, $payment->payment_reference);
+
+    expect($reconciled->status)->toBe('PENDING')
+        ->and($reconciled->metadata['reconciliation_state'])->toBe('INDETERMINATE')
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00');
+});
+
+it('keeps a payment pending when definitive reconciliation has no evidence', function () {
+    [, $staff, , $invoice] = phase3Context('P3S4');
+    $service = phase3PaymentService();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueInitializationResult(PaymentInitializationResult::indeterminate(
+        'provider timeout',
+        'FAKE-RECONCILE-FAILURE-004',
+    ));
+
+    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '10.00']))
+        ->toThrow(PaymentGatewayException::class);
+
+    $payment = Payment::query()->where('invoice_id', $invoice->id)->firstOrFail();
+    $gateway->queueReconciliationResult(PaymentReconciliationResult::definitiveFailure(
+        $payment->payment_reference,
+        'FAKE-RECONCILE-FAILURE-004',
+        null,
+        'No provider transaction exists.',
+    ));
+
+    $reconciled = $service->reconcile($staff, $payment->payment_reference);
+
+    expect($reconciled->status)->toBe('PENDING')
+        ->and($reconciled->metadata['reconciliation_state'])->toBe('INDETERMINATE')
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00');
+});
+
+it('rejects invalid definitive reconciliation evidence', function () {
+    expect(fn () => PaymentReconciliationEvidence::fromValidatedProviderResponse('FAKE-REF', ''))
+        ->toThrow(LogicException::class);
+});
+
+it('does not allocate twice when reconciliation is repeated', function () {
+    [, $staff, , $invoice] = phase3Context('P3U');
+    $service = phase3PaymentService();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueInitializationResult(PaymentInitializationResult::indeterminate(
+        'provider timeout',
+        'FAKE-RECONCILE-002',
+    ));
+
+    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '10.00']))
+        ->toThrow(PaymentGatewayException::class);
+
+    $payment = Payment::query()->where('invoice_id', $invoice->id)->firstOrFail();
+    $gateway->queueReconciliationResult(PaymentReconciliationResult::successful(
+        $payment->payment_reference,
+        'FAKE-RECONCILE-002',
+        1000,
+        'NGN',
+    ));
+    $service->reconcile($staff, $payment->payment_reference);
+    $repeated = $service->reconcile($staff, $payment->payment_reference);
+
+    expect($repeated->status)->toBe('SUCCESSFUL')
+        ->and($invoice->fresh()->amount_paid)->toBe('10.00')
+        ->and($payment->fresh()->allocations)->toHaveCount(1);
+});
+
+it('does not finalize reconciliation when provider identity data conflicts', function (string $providerReference, int $amountCents, string $currency) {
+    [, $staff, , $invoice] = phase3Context('P3V');
+    $service = phase3PaymentService();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueInitializationResult(PaymentInitializationResult::indeterminate(
+        'provider timeout',
+        'FAKE-RECONCILE-003',
+    ));
+
+    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '25.00']))
+        ->toThrow(PaymentGatewayException::class);
+
+    $payment = Payment::query()->where('invoice_id', $invoice->id)->firstOrFail();
+    $gateway->queueReconciliationResult(PaymentReconciliationResult::successful(
+        $payment->payment_reference,
+        $providerReference,
+        $amountCents,
+        $currency,
+    ));
+
+    $reconciled = $service->reconcile($staff, $payment->payment_reference);
+
+    expect($reconciled->status)->toBe('PENDING')
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00')
+        ->and($payment->fresh()->allocations)->toHaveCount(0);
+})->with([
+    ['FAKE-WRONG', 2500, 'NGN'],
+    ['FAKE-RECONCILE-003', 2501, 'NGN'],
+    ['FAKE-RECONCILE-003', 2500, 'USD'],
+]);
+
+it('rolls back reconciliation finalization after financial mutations are attempted', function () {
+    [, $staff, , $invoice] = phase3Context('P3W');
+    $service = phase3PaymentService();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueInitializationResult(PaymentInitializationResult::indeterminate(
+        'provider timeout',
+        'FAKE-RECONCILE-004',
+    ));
+
+    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '25.00']))
+        ->toThrow(PaymentGatewayException::class);
+
+    $payment = Payment::query()->where('invoice_id', $invoice->id)->firstOrFail();
+    $initialItem = $invoice->items()->firstOrFail();
+    $initialItemPaid = $initialItem->amount_paid;
+    $initialItemBalance = $initialItem->balance;
+    $initialMetadata = $payment->metadata;
+    $initialPaidAt = $payment->paid_at;
+    $initialVerifiedAt = $payment->verified_at;
+    Payment::updated(function (Payment $updatedPayment): void {
+        if ($updatedPayment->status === 'SUCCESSFUL') {
+            throw new RuntimeException('simulated post-payment mutation failure');
+        }
+    });
+    $gateway->queueReconciliationResult(PaymentReconciliationResult::successful(
+        $payment->payment_reference,
+        'FAKE-RECONCILE-004',
+        2500,
+        'NGN',
+    ));
+
+    try {
+        expect(fn () => $service->reconcile($staff, $payment->payment_reference))
+            ->toThrow(RuntimeException::class);
+    } finally {
+        Payment::flushEventListeners();
+    }
+
+    expect($payment->fresh()->status)->toBe('PENDING')
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00')
+        ->and($invoice->fresh()->balance)->toBe('100.00')
+        ->and($invoice->fresh()->status)->toBe('UNPAID')
+        ->and($payment->fresh()->provider_reference)->toBeNull()
+        ->and($payment->fresh()->paid_at)->toBe($initialPaidAt)
+        ->and($payment->fresh()->verified_at)->toBe($initialVerifiedAt)
+        ->and($payment->fresh()->metadata)->toBe($initialMetadata)
+        ->and($payment->fresh()->allocations)->toHaveCount(0)
+        ->and($invoice->items()->firstOrFail()->amount_paid)->toBe($initialItemPaid)
+        ->and($invoice->items()->firstOrFail()->balance)->toBe($initialItemBalance);
+});
+
+it('rejects reconciliation inside a caller-owned transaction before contacting the gateway', function () {
+    [, $staff, , $invoice] = phase3Context('P3X');
+    $service = phase3PaymentService();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueInitializationResult(PaymentInitializationResult::indeterminate('provider timeout'));
+
+    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '10.00']))
+        ->toThrow(PaymentGatewayException::class);
+
+    $payment = Payment::query()->where('invoice_id', $invoice->id)->firstOrFail();
+    $reconciliationCalls = 0;
+    $gateway->observeReconciliation(function () use (&$reconciliationCalls): void {
+        $reconciliationCalls++;
+    });
+
+    DB::beginTransaction();
+
+    expect(fn () => $service->reconcile($staff, $payment->payment_reference))
+        ->toThrow(LogicException::class);
+
+    DB::rollBack();
+
+    expect($reconciliationCalls)->toBe(0)
+        ->and($payment->fresh()->status)->toBe('PENDING')
+        ->and(Payment::query()->where('invoice_id', $invoice->id)->count())->toBe(1);
 });
 
 it('refuses a fresh initialization while an indeterminate attempt exists', function () {
