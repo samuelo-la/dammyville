@@ -1,0 +1,746 @@
+<?php
+
+use App\Contracts\PaymentGateway;
+use App\Models\Payment;
+use App\Models\School;
+use App\Models\User;
+use App\Payments\PaymentInitializationResult;
+use App\Payments\PaymentRetryHandle;
+use App\Payments\PaymentVerificationResult;
+use App\Services\AcademicSessionService;
+use App\Services\FeeStructureService;
+use App\Services\FeeTypeService;
+use App\Services\InvoiceGenerationService;
+use App\Services\Payments\FakePaymentGateway;
+use App\Services\Payments\PaymentGatewayException;
+use App\Services\Payments\PaymentService;
+use App\Services\SchoolClassService;
+use App\Services\StudentEnrollmentService;
+use App\Services\StudentService;
+use App\Services\TermService;
+use Illuminate\Database\QueryException;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+use Ramsey\Uuid\Uuid;
+
+uses(RefreshDatabase::class);
+
+function phase3Context(string $code = 'P3A'): array
+{
+    $school = School::create(['name' => 'Phase 3A School', 'code' => $code]);
+    config(['school.id' => $school->id]);
+
+    $staff = User::factory()->make();
+    $staff->school_id = $school->id;
+    $staff->save();
+
+    $session = app(AcademicSessionService::class)->create($staff, [
+        'name' => '2026/2027',
+        'start_date' => '2026-09-01',
+        'end_date' => '2027-07-31',
+    ]);
+    $term = app(TermService::class)->create($staff, $session, [
+        'name' => 'First Term',
+        'code' => 'FIRST',
+        'sort_order' => 1,
+    ]);
+    $class = app(SchoolClassService::class)->create($staff, ['name' => 'JSS 1']);
+    $student = app(StudentService::class)->create($staff, [
+        'student_id' => 'P3A-STU-001',
+        'admission_number' => 'P3A-ADM-001',
+        'first_name' => 'Ada',
+        'last_name' => 'Student',
+    ]);
+    $enrollment = app(StudentEnrollmentService::class)->enroll($staff, $student, $session, $term, $class);
+    $feeType = app(FeeTypeService::class)->create($staff, [
+        'name' => 'Tuition',
+        'code' => 'TUITION',
+    ]);
+    app(FeeStructureService::class)->create($staff, $class, $session, $term, $feeType, [
+        'amount' => '100.00',
+        'is_required' => true,
+    ]);
+
+    $invoice = app(InvoiceGenerationService::class)->generate($staff, $enrollment);
+
+    return [$school, $staff, $student, $invoice];
+}
+
+function phase3PaymentService(): PaymentService
+{
+    return app(PaymentService::class);
+}
+
+it('binds the fake gateway without external credentials', function () {
+    expect(app(PaymentGateway::class))->toBeInstanceOf(FakePaymentGateway::class);
+});
+
+it('fails closed for unsupported gateway configurations', function (string $driver) {
+    config(['payment.driver' => $driver]);
+    app()->detectEnvironment(fn (): string => 'production');
+    app()->forgetInstance(PaymentGateway::class);
+
+    expect(fn () => app(PaymentGateway::class))
+        ->toThrow(LogicException::class);
+
+    config(['payment.driver' => 'fake']);
+    app()->detectEnvironment(fn (): string => 'testing');
+    app()->forgetInstance(PaymentGateway::class);
+})->with(['', 'invalid', 'paystack', 'fake']);
+
+it('fails closed when the gateway driver configuration is missing', function () {
+    config()->offsetUnset('payment.driver');
+    app()->detectEnvironment(fn (): string => 'production');
+    app()->forgetInstance(PaymentGateway::class);
+
+    expect(fn () => app(PaymentGateway::class))
+        ->toThrow(LogicException::class);
+})->after(function () {
+    config(['payment.driver' => 'fake']);
+    app()->detectEnvironment(fn (): string => 'testing');
+    app()->forgetInstance(PaymentGateway::class);
+});
+
+it('allows the explicitly configured fake gateway in local and testing environments', function (string $environment) {
+    config(['payment.driver' => 'fake']);
+    app()->detectEnvironment(fn (): string => $environment);
+    app()->forgetInstance(PaymentGateway::class);
+
+    expect(app(PaymentGateway::class))->toBeInstanceOf(FakePaymentGateway::class);
+})->with(['local', 'testing']);
+
+it('initializes a server-controlled pending partial payment', function () {
+    [, $staff, $student, $invoice] = phase3Context();
+
+    $payment = phase3PaymentService()->initialize($staff, $invoice, [
+        'amount' => '25.50',
+        'parent_email' => 'parent@example.test',
+        'parent_phone' => '08000000000',
+        'school_id' => 999999,
+        'status' => 'SUCCESSFUL',
+        'amount_paid' => '100.00',
+        'idempotency_key' => 'server-controlled-001',
+    ]);
+
+    expect($payment->status)->toBe('PENDING')
+        ->and($payment->amount)->toBe('25.50')
+        ->and($payment->school_id)->toBe($staff->school_id)
+        ->and($payment->student_id)->toBe($student->id)
+        ->and($payment->invoice_id)->toBe($invoice->id)
+        ->and($payment->payment_reference)->not->toBeEmpty()
+        ->and($payment->provider_reference)->toStartWith('FAKE-');
+});
+
+it('rejects invalid payment amounts and overpayments', function (mixed $amount) {
+    [, $staff, , $invoice] = phase3Context();
+
+    expect(fn () => phase3PaymentService()->initialize($staff, $invoice, ['amount' => $amount]))
+        ->toThrow(ValidationException::class);
+})->with([0, '0.00', '-1.00', '10.001', '100.01', 10.5]);
+
+it('rejects payments for paid or cancelled invoices', function (string $status) {
+    [, $staff, , $invoice] = phase3Context();
+    $invoice->status = $status;
+    $invoice->save();
+
+    expect(fn () => phase3PaymentService()->initialize($staff, $invoice, ['amount' => '10.00']))
+        ->toThrow(ValidationException::class);
+})->with(['PAID', 'CANCELLED']);
+
+it('marks provider initialization failures as failed without applying funds', function () {
+    [, $staff, , $invoice] = phase3Context();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueInitializationResult(PaymentInitializationResult::failed('simulated provider failure'));
+
+    $payment = phase3PaymentService()->initialize($staff, $invoice, ['amount' => '10.00', 'idempotency_key' => 'failed-init-001']);
+
+    expect($payment->status)->toBe('FAILED')
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00')
+        ->and($invoice->fresh()->balance)->toBe('100.00');
+});
+
+it('reuses an initialization attempt through its server-issued payment handle', function () {
+    [, $staff, , $invoice] = phase3Context('P3E');
+    $service = phase3PaymentService();
+
+    $first = $service->initialize($staff, $invoice, [
+        'amount' => '10.00',
+    ]);
+    $second = $service->initialize($staff, $invoice, [
+        'amount' => '10.00',
+        'status' => 'SUCCESSFUL',
+        'balance' => '0.00',
+    ], $service->issueRetryHandle($staff, $invoice, $first));
+
+    expect($second->id)->toBe($first->id)
+        ->and(Payment::query()->where('invoice_id', $invoice->id)->count())->toBe(1);
+});
+
+it('rethrows retry-handle database exceptions without looking up a nullable key', function () {
+    [, $staff, , $invoice] = phase3Context('P3T');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $handle = $service->issueRetryHandle($staff, $invoice, $payment);
+    $unrelated = $payment->replicate();
+    $unrelated->payment_reference = 'PAY-NULL-'.Str::random(24);
+    $unrelated->idempotency_key = null;
+    $unrelated->provider_reference = null;
+    $unrelated->metadata = ['retry_handle_nonce' => Str::uuid()->toString()];
+    $unrelated->save();
+    $exception = new QueryException(
+        'testing',
+        'payment insert',
+        [],
+        new RuntimeException('unrelated database failure'),
+    );
+
+    DB::partialMock()
+        ->shouldReceive('transaction')
+        ->once()
+        ->andThrow($exception);
+
+    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '10.00'], $handle))
+        ->toThrow(QueryException::class);
+
+    expect($unrelated->fresh()->id)->not->toBeNull();
+});
+
+it('recovers only the matching payment after a genuine unique-key conflict', function () {
+    [, $staff, , $invoice] = phase3Context('P3U');
+    $service = phase3PaymentService();
+    $first = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $idempotencyUuid = Uuid::fromString((string) Str::after($first->idempotency_key, 'IDEMP-'));
+    Str::createUuidsUsingSequence([
+        $idempotencyUuid,
+        Uuid::uuid4(),
+    ]);
+
+    try {
+        $recovered = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    } finally {
+        Str::createUuidsUsing(null);
+    }
+
+    expect($recovered->id)->toBe($first->id)
+        ->and(Payment::query()->where('invoice_id', $invoice->id)->count())->toBe(1);
+});
+
+it('rethrows unrelated initialization database errors instead of returning an existing payment', function () {
+    [, $staff, , $invoice] = phase3Context('P3V');
+    $service = phase3PaymentService();
+    $existing = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $intendedUuid = Uuid::fromString('11111111-1111-4111-8111-111111111111');
+    $intendedKey = 'IDEMP-'.strtoupper($intendedUuid->toString());
+    $existing->idempotency_key = $intendedKey;
+    $existing->save();
+    $exception = new QueryException(
+        'testing',
+        'payment insert',
+        [],
+        new RuntimeException('unrelated database failure'),
+    );
+
+    Str::createUuidsUsingSequence([$intendedUuid]);
+
+    try {
+        DB::partialMock()
+            ->shouldReceive('transaction')
+            ->once()
+            ->andThrow($exception);
+
+        expect(fn () => $service->initialize($staff, $invoice, ['amount' => '10.00']))
+            ->toThrow(QueryException::class);
+    } finally {
+        Str::createUuidsUsing(null);
+    }
+
+    expect($existing->fresh()->id)->not->toBeNull()
+        ->and($existing->fresh()->idempotency_key)->toBe($intendedKey)
+        ->and(Payment::query()->where('invoice_id', $invoice->id)->count())->toBe(1);
+});
+
+it('does not recover a payment for a non-unique MySQL integrity error', function () {
+    [, $staff, , $invoice] = phase3Context('P3W');
+    $service = phase3PaymentService();
+    $existing = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $intendedUuid = Uuid::fromString('22222222-2222-4222-8222-222222222222');
+    $existing->idempotency_key = 'IDEMP-'.strtoupper($intendedUuid->toString());
+    $existing->save();
+    $previous = new PDOException('Cannot add or update a child row');
+    $previous->errorInfo = ['23000', 1452, 'Cannot add or update a child row'];
+    $exception = new QueryException('testing', 'payment insert', [], $previous);
+
+    Str::createUuidsUsingSequence([$intendedUuid]);
+
+    try {
+        DB::partialMock()
+            ->shouldReceive('transaction')
+            ->once()
+            ->andThrow($exception);
+
+        expect(fn () => $service->initialize($staff, $invoice, ['amount' => '10.00']))
+            ->toThrow(QueryException::class);
+    } finally {
+        Str::createUuidsUsing(null);
+    }
+});
+
+it('does not recover a payment for a non-unique SQLite integrity error', function () {
+    [, $staff, , $invoice] = phase3Context('P3X');
+    $service = phase3PaymentService();
+    $existing = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $intendedUuid = Uuid::fromString('33333333-3333-4333-8333-333333333333');
+    $existing->idempotency_key = 'IDEMP-'.strtoupper($intendedUuid->toString());
+    $existing->save();
+    $previous = new PDOException('FOREIGN KEY constraint failed');
+    $previous->errorInfo = ['23000', 19, 'FOREIGN KEY constraint failed'];
+    $exception = new QueryException('testing', 'payment insert', [], $previous);
+
+    Str::createUuidsUsingSequence([$intendedUuid]);
+
+    try {
+        DB::partialMock()
+            ->shouldReceive('transaction')
+            ->once()
+            ->andThrow($exception);
+
+        expect(fn () => $service->initialize($staff, $invoice, ['amount' => '10.00']))
+            ->toThrow(QueryException::class);
+    } finally {
+        Str::createUuidsUsing(null);
+    }
+});
+
+it('recovers a matching payment for a SQLite unique constraint error', function () {
+    [, $staff, , $invoice] = phase3Context('P3Y');
+    $service = phase3PaymentService();
+    $existing = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $intendedUuid = Uuid::fromString('44444444-4444-4444-8444-444444444444');
+    $existing->idempotency_key = 'IDEMP-'.strtoupper($intendedUuid->toString());
+    $existing->save();
+    $previous = new PDOException('UNIQUE constraint failed: payments.invoice_idempotency_key');
+    $previous->errorInfo = ['23000', 19, 'UNIQUE constraint failed: payments.invoice_idempotency_key'];
+    $exception = new QueryException('testing', 'payment insert', [], $previous);
+
+    Str::createUuidsUsingSequence([$intendedUuid]);
+
+    try {
+        DB::partialMock()
+            ->shouldReceive('transaction')
+            ->once()
+            ->andThrow($exception);
+
+        $recovered = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    } finally {
+        Str::createUuidsUsing(null);
+    }
+
+    expect($recovered->id)->toBe($existing->id);
+});
+
+it('leaves initialization indeterminate and refuses blind retries after a provider exception', function () {
+    [, $staff, , $invoice] = phase3Context('P3F');
+    $service = phase3PaymentService();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueInitializationException(new PaymentGatewayException('temporary provider failure'));
+    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '10.00']))
+        ->toThrow(PaymentGatewayException::class);
+
+    $pending = Payment::query()->where('invoice_id', $invoice->id)->firstOrFail();
+    expect($pending->status)->toBe('PENDING')
+        ->and($pending->provider_reference)->toBeNull()
+        ->and($pending->metadata['initialization_state'])->toBe('INDETERMINATE');
+
+    expect(fn () => $service->initialize($staff, $invoice, [
+        'amount' => '10.00',
+    ], $service->issueRetryHandle($staff, $invoice, $pending)))->toThrow(PaymentGatewayException::class);
+});
+
+it('normalizes unexpected initialization exceptions without retrying', function () {
+    [, $staff, , $invoice] = phase3Context('P3H');
+    $service = phase3PaymentService();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueInitializationException(new RuntimeException('network timeout'));
+
+    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '10.00']))
+        ->toThrow(PaymentGatewayException::class);
+
+    $payment = Payment::query()->where('invoice_id', $invoice->id)->firstOrFail();
+
+    expect($payment->status)->toBe('PENDING')
+        ->and($payment->metadata['initialization_state'])->toBe('INDETERMINATE');
+});
+
+it('applies a successful payment deterministically and idempotently', function () {
+    [, $staff, $student, $invoice] = phase3Context();
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '25.50', 'idempotency_key' => 'success-payment-001']);
+
+    $verified = $service->verify($staff, $payment->payment_reference);
+    $repeated = $service->verify($staff, $payment->payment_reference);
+    $freshInvoice = $invoice->fresh();
+
+    expect($verified->status)->toBe('SUCCESSFUL')
+        ->and($repeated->status)->toBe('SUCCESSFUL')
+        ->and($freshInvoice->amount_paid)->toBe('25.50')
+        ->and($freshInvoice->balance)->toBe('74.50')
+        ->and($freshInvoice->status)->toBe('PARTIALLY_PAID')
+        ->and($payment->fresh()->allocations)->toHaveCount(1)
+        ->and($payment->fresh()->allocations->sum('amount'))->toBe(25.5)
+        ->and($student->fresh()->payments)->toHaveCount(1);
+});
+
+it('calls the provider without an open database transaction', function () {
+    [, $staff, , $invoice] = phase3Context('P3V');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '25.50', 'idempotency_key' => 'outside-transaction-001']);
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $transactionLevel = null;
+    $baselineTransactionLevel = DB::transactionLevel();
+    $gateway->observeVerification(function () use (&$transactionLevel): void {
+        $transactionLevel = DB::transactionLevel();
+    });
+
+    $verified = $service->verify($staff, $payment->payment_reference);
+
+    expect($transactionLevel)->toBe($baselineTransactionLevel)
+        ->and($verified->status)->toBe('SUCCESSFUL');
+});
+
+it('does not apply a provider result when persisted payment state changes during verification', function () {
+    [, $staff, , $invoice] = phase3Context('P3W');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '25.50', 'idempotency_key' => 'stale-verification-001']);
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->observeVerification(function () use ($payment): void {
+        $changedPayment = $payment->fresh();
+        $changedPayment->amount = '30.00';
+        $changedPayment->save();
+    });
+
+    expect(fn () => $service->verify($staff, $payment->payment_reference))
+        ->toThrow(ValidationException::class);
+
+    expect($payment->fresh()->status)->toBe('PENDING')
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00')
+        ->and($payment->fresh()->allocations)->toHaveCount(0);
+});
+
+it('keeps verification pending after an unexpected provider exception', function () {
+    [, $staff, , $invoice] = phase3Context('P3I');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '10.00', 'idempotency_key' => 'unexpected-verify-001']);
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueVerificationException(new RuntimeException('network timeout'));
+
+    $verified = $service->verify($staff, $payment->payment_reference);
+
+    expect($verified->status)->toBe('PENDING')
+        ->and($verified->metadata['verification_state'])->toBe('RETRYABLE_ERROR')
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00');
+});
+
+it('rejects invalid persisted provider references before contacting the gateway', function (?string $providerReference) {
+    [, $staff, , $invoice] = phase3Context('P3Q');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $payment->provider_reference = $providerReference;
+    $payment->save();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $called = false;
+    $gateway->observeVerification(function () use (&$called): void {
+        $called = true;
+    });
+
+    expect(fn () => $service->verify($staff, $payment->payment_reference))
+        ->toThrow(ValidationException::class);
+
+    expect($called)->toBeFalse()
+        ->and($payment->fresh()->status)->toBe('PENDING')
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00')
+        ->and($payment->fresh()->allocations)->toHaveCount(0);
+})->with([null, '', '   ', "bad\nreference"]);
+
+it('supports partial payment followed by full settlement', function () {
+    [, $staff, , $invoice] = phase3Context();
+    $service = phase3PaymentService();
+
+    $first = $service->initialize($staff, $invoice, ['amount' => '25.00', 'idempotency_key' => 'partial-payment-001']);
+    $service->verify($staff, $first->payment_reference);
+    $second = $service->initialize($staff, $invoice->fresh(), ['amount' => '75.00', 'idempotency_key' => 'partial-payment-002']);
+    $service->verify($staff, $second->payment_reference);
+
+    $settledInvoice = $invoice->fresh();
+
+    expect($settledInvoice->amount_paid)->toBe('100.00')
+        ->and($settledInvoice->balance)->toBe('0.00')
+        ->and($settledInvoice->status)->toBe('PAID')
+        ->and($settledInvoice->items->first()->amount_paid)->toBe('100.00')
+        ->and($settledInvoice->items->first()->balance)->toBe('0.00');
+});
+
+it('does not apply failed, abandoned, mismatched, or incorrectly valued verifications', function (PaymentVerificationResult $result, string $expectedStatus) {
+    [, $staff, , $invoice] = phase3Context();
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '25.00', 'idempotency_key' => 'failed-verify-001']);
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->setVerificationResult($payment->provider_reference, $result);
+
+    $verified = $service->verify($staff, $payment->payment_reference);
+    $freshInvoice = $invoice->fresh();
+
+    expect($verified->status)->toBe($expectedStatus)
+        ->and($freshInvoice->amount_paid)->toBe('0.00')
+        ->and($freshInvoice->balance)->toBe('100.00')
+        ->and($payment->fresh()->allocations)->toHaveCount(0);
+})->with([
+    [PaymentVerificationResult::failed(), 'PENDING'],
+    [PaymentVerificationResult::abandoned(), 'PENDING'],
+    [PaymentVerificationResult::successful('FAKE-WRONG', 2500, 'NGN'), 'PENDING'],
+    [PaymentVerificationResult::successful('unused', 2501, 'NGN'), 'PENDING'],
+    [PaymentVerificationResult::successful('unused', 2500, 'USD'), 'PENDING'],
+    [new PaymentVerificationResult('SUCCESSFUL', null, 2500, 'NGN'), 'PENDING'],
+    [PaymentVerificationResult::providerError(), 'PENDING'],
+    [new PaymentVerificationResult('UNKNOWN', null, 0, 'NGN'), 'PENDING'],
+    [new PaymentVerificationResult('FAILED', null, 1, 'NGN'), 'PENDING'],
+    [new PaymentVerificationResult('SUCCESSFUL', null, 2500, 'NGN'), 'PENDING'],
+]);
+
+it('validates every payment verification result factory without allocating funds', function (
+    PaymentVerificationResult $result,
+    string $status,
+    ?string $providerReference,
+    int $amountCents,
+    string $currency
+) {
+    expect($result->status)->toBe($status)
+        ->and($result->providerReference)->toBe($providerReference)
+        ->and($result->amountCents)->toBe($amountCents)
+        ->and($result->currency)->toBe($currency);
+})->with([
+    [PaymentVerificationResult::successful('FAKE-FACTORY', 2500, 'NGN'), 'SUCCESSFUL', 'FAKE-FACTORY', 2500, 'NGN'],
+    [PaymentVerificationResult::failed(), 'FAILED', null, 0, 'NGN'],
+    [PaymentVerificationResult::abandoned(), 'ABANDONED', null, 0, 'NGN'],
+    [PaymentVerificationResult::providerError(), 'ERROR', null, 0, 'NGN'],
+]);
+
+it('does not allocate funds when invoice items change during provider verification', function () {
+    [, $staff, , $invoice] = phase3Context('P3X');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '25.00']);
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->observeVerification(function () use ($invoice): void {
+        $item = $invoice->items()->firstOrFail();
+        $item->total_amount = '90.00';
+        $item->balance = '90.00';
+        $item->save();
+    });
+
+    expect(fn () => $service->verify($staff, $payment->payment_reference))
+        ->toThrow(ValidationException::class);
+
+    expect($payment->fresh()->status)->toBe('PENDING')
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00')
+        ->and($payment->fresh()->allocations)->toHaveCount(0);
+});
+
+it('keeps repeated failed verification idempotent', function () {
+    [, $staff, , $invoice] = phase3Context('P3C');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '25.00', 'idempotency_key' => 'duplicate-ref-001']);
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->setVerificationResult($payment->provider_reference, PaymentVerificationResult::failed());
+
+    $service->verify($staff, $payment->payment_reference);
+    $repeated = $service->verify($staff, $payment->payment_reference);
+
+    expect($repeated->status)->toBe('PENDING')
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00')
+        ->and($payment->fresh()->allocations)->toHaveCount(0);
+});
+
+it('allows a later successful verification after a non-final provider outcome', function () {
+    [, $staff, , $invoice] = phase3Context('P3R');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '25.00']);
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->setVerificationResult($payment->provider_reference, PaymentVerificationResult::failed());
+
+    expect($service->verify($staff, $payment->payment_reference)->status)->toBe('PENDING');
+
+    $gateway->setVerificationResult(
+        $payment->provider_reference,
+        PaymentVerificationResult::successful($payment->provider_reference, 2500, 'NGN'),
+    );
+
+    expect($service->verify($staff, $payment->payment_reference)->status)->toBe('SUCCESSFUL')
+        ->and($invoice->fresh()->amount_paid)->toBe('25.00')
+        ->and($payment->fresh()->allocations)->toHaveCount(1);
+});
+
+it('does not let a verification exception permanently block recovery from non-final statuses', function (string $status) {
+    [, $staff, , $invoice] = phase3Context('P3S'.$status);
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '25.00']);
+    $payment->status = $status;
+    $payment->save();
+
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueVerificationException(new RuntimeException('temporary verification failure'));
+
+    expect($service->verify($staff, $payment->payment_reference)->status)->toBe($status);
+
+    $gateway->setVerificationResult(
+        $payment->provider_reference,
+        PaymentVerificationResult::successful($payment->provider_reference, 2500, 'NGN'),
+    );
+
+    expect($service->verify($staff, $payment->payment_reference)->status)->toBe('SUCCESSFUL')
+        ->and($invoice->fresh()->amount_paid)->toBe('25.00')
+        ->and($payment->fresh()->allocations)->toHaveCount(1);
+})->with(['FAILED', 'ABANDONED']);
+
+it('rejects duplicate provider references during initialization', function () {
+    [, $staff, , $invoice] = phase3Context('P3D');
+    $service = phase3PaymentService();
+    $first = $service->initialize($staff, $invoice, ['amount' => '25.00', 'idempotency_key' => 'multi-item-001']);
+    $invoice->refresh();
+    /** @var FakePaymentGateway $gateway */
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueInitializationResult(PaymentInitializationResult::successful(
+        $first->provider_reference,
+        2500,
+        'NGN',
+    ));
+
+    expect(fn () => $service->initialize($staff, $invoice, [
+        'amount' => '25.00',
+        'idempotency_key' => 'duplicate-ref-002',
+    ]))
+        ->toThrow(PaymentGatewayException::class);
+});
+
+it('rejects reusing an idempotency key with a different amount', function () {
+    [, $staff, , $invoice] = phase3Context('P3J');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, [
+        'amount' => '25.00',
+    ]);
+
+    expect(fn () => $service->initialize($staff, $invoice, [
+        'amount' => '30.00',
+    ], $service->issueRetryHandle($staff, $invoice, $payment)))->toThrow(ValidationException::class);
+});
+
+it('cannot use a client-supplied idempotency value to select an existing attempt', function () {
+    [, $staff, , $invoice] = phase3Context('P3K');
+    $service = phase3PaymentService();
+
+    $first = $service->initialize($staff, $invoice, [
+        'amount' => '10.00',
+    ]);
+    $second = $service->initialize($staff, $invoice, [
+        'amount' => '10.00',
+        'idempotency_key' => $first->idempotency_key,
+    ]);
+
+    expect($second->id)->not->toBe($first->id)
+        ->and(Payment::query()->where('invoice_id', $invoice->id)->count())->toBe(2);
+});
+
+it('rejects a stale retry handle after persisted payment identity changes', function () {
+    [, $staff, , $invoice] = phase3Context('P3L');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $handle = $service->issueRetryHandle($staff, $invoice, $payment);
+    $payment->amount = '11.00';
+    $payment->save();
+
+    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '11.00'], $handle))
+        ->toThrow(ValidationException::class);
+});
+
+it('rejects a retry handle across invoice boundaries', function () {
+    [, $staff, , $invoice] = phase3Context('P3M');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $handle = $service->issueRetryHandle($staff, $invoice, $payment);
+    $otherInvoice = $invoice->replicate();
+    $otherInvoice->invoice_number = 'INV-OTHER';
+    $otherInvoice->save();
+
+    expect(fn () => $service->initialize($staff, $otherInvoice, ['amount' => '10.00'], $handle))
+        ->toThrow(ValidationException::class);
+});
+
+it('does not accept a fabricated payment model as a retry handle', function () {
+    [, $staff, , $invoice] = phase3Context('P3N');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $payment->id = $payment->id + 1000;
+
+    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '10.00'], $payment))
+        ->toThrow(TypeError::class);
+});
+
+it('does not issue a retry handle from an unsaved payment model', function () {
+    expect(fn () => PaymentRetryHandle::issue(new Payment([
+        'metadata' => ['retry_handle_nonce' => 'fabricated'],
+    ])))->toThrow(LogicException::class);
+});
+
+it('allocates across multiple invoice items without over-allocation', function () {
+    [, $staff, , $invoice] = phase3Context('P3B');
+    $secondItem = $invoice->items()->first()->replicate();
+    $secondItem->description = 'Development Levy';
+    $secondItem->total_amount = '40.00';
+    $secondItem->amount_paid = '0.00';
+    $secondItem->balance = '40.00';
+    $secondItem->save();
+    $invoice->total_amount = '140.00';
+    $invoice->balance = '140.00';
+    $invoice->save();
+
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice->fresh(), ['amount' => '120.00', 'idempotency_key' => 'multi-item-002']);
+    $service->verify($staff, $payment->payment_reference);
+
+    $items = $invoice->fresh()->items;
+
+    expect($items[0]->amount_paid)->toBe('100.00')
+        ->and($items[0]->balance)->toBe('0.00')
+        ->and($items[1]->amount_paid)->toBe('20.00')
+        ->and($items[1]->balance)->toBe('20.00')
+        ->and($payment->fresh()->allocations->sum('amount'))->toBe(120.0);
+});
+
+it('refuses to apply a payment when invoice and item aggregates are inconsistent', function () {
+    [, $staff, , $invoice] = phase3Context('P3G');
+    $invoice->amount_paid = '1.00';
+    $invoice->balance = '99.00';
+    $invoice->save();
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice->fresh(), ['amount' => '10.00', 'idempotency_key' => 'inconsistent-state-001']);
+
+    expect(fn () => $service->verify($staff, $payment->payment_reference))
+        ->toThrow(ValidationException::class);
+
+    expect($payment->fresh()->status)->toBe('PENDING')
+        ->and($invoice->fresh()->amount_paid)->toBe('1.00')
+        ->and($invoice->fresh()->balance)->toBe('99.00')
+        ->and($payment->fresh()->allocations)->toHaveCount(0);
+});

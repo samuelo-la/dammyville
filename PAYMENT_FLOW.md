@@ -1,5 +1,52 @@
 # Payment Flow
 
+## Phase 3A development foundation
+
+Phase 3A uses the internal `PaymentGateway` contract and a deterministic
+`FakePaymentGateway`. The fake provider never makes network requests and
+requires no credentials. It is available only when
+`PAYMENT_GATEWAY_DRIVER=fake` is explicitly configured in the `local` or
+`testing` environment. Non-testing environments fail closed unless a future
+real gateway is explicitly bound. Real Paystack integration is intentionally
+deferred to a later phase.
+
+Initialization creates a durable local `PENDING` payment before calling the
+provider. The provider call is outside the database transaction because an
+external provider operation cannot be rolled back by a local database
+rollback. Provider exceptions and indeterminate results leave the payment
+pending with `INDETERMINATE` metadata for reconciliation; they never change
+invoice balances. The service refuses to invoke provider initialization again
+for an indeterminate attempt. A future provider adapter may use the stable
+local payment reference and idempotency key only where the provider documents
+matching idempotency semantics. No provider lookup or reconciliation job exists
+in Phase 3A, so these attempts require explicit future reconciliation rather
+than blind retry.
+
+Verification reads the current attempt before calling the gateway without
+holding database locks. It then locks the payment, invoice, and invoice items
+and reloads them before applying a successful result. If persisted identity or
+status changed while the provider call was in flight, the stale result is
+rejected or treated as already terminal; invoice balances are not changed.
+
+The server generates a stable opaque `idempotency_key` for each new payment
+attempt and persists it. Retries use an internal, server-issued
+`PaymentRetryHandle`; client-supplied `idempotency_key` values are ignored and
+cannot select an existing attempt. The handle is checked against a fresh,
+school-scoped payment row, its invoice, amount, recorded user, and permitted
+status. The key is not a financial value and remains stable when a request
+times out. The
+`payments.invoice_id` and `payments.idempotency_key` pair is protected by a
+database unique constraint, so retries reuse the same payment attempt instead
+of creating unlimited attempts. The current Phase 3A service exposes no HTTP
+controller; a future controller must keep the payment retry handle behind an
+authenticated, authorized server boundary.
+
+`payments.provider_reference` is the canonical provider-neutral reference for
+the Phase 3A `PaymentGateway` abstraction. It remains separate from the legacy
+`paystack_reference` column, which is not overwritten or repurposed. A future
+Paystack adapter will store its provider transaction reference in
+`provider_reference` while preserving the legacy field's existing meaning.
+
 ## Public Payment Flow
 
 The public payment system does not use parent accounts.
