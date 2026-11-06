@@ -6,12 +6,24 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use LogicException;
 
 class Receipt extends Model
 {
     use HasFactory;
 
     protected $fillable = [];
+
+    protected static function booted(): void
+    {
+        static::updating(function (): void {
+            throw new LogicException('Payment receipt snapshots are immutable.');
+        });
+
+        static::deleting(function (): void {
+            throw new LogicException('Payment receipts cannot be deleted.');
+        });
+    }
 
     public function school(): BelongsTo
     {

@@ -2,6 +2,7 @@
 
 use App\Contracts\PaymentGateway;
 use App\Models\Payment;
+use App\Models\Receipt;
 use App\Models\School;
 use App\Models\User;
 use App\Payments\PaymentInitializationRequest;
@@ -17,11 +18,13 @@ use App\Services\InvoiceGenerationService;
 use App\Services\Payments\FakePaymentGateway;
 use App\Services\Payments\PaymentGatewayException;
 use App\Services\Payments\PaymentService;
+use App\Services\ReceiptService;
 use App\Services\SchoolClassService;
 use App\Services\StudentEnrollmentService;
 use App\Services\StudentService;
 use App\Services\TermService;
 use Illuminate\Database\QueryException;
+use Illuminate\Events\Dispatcher;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -225,7 +228,275 @@ it('reconciles an indeterminate initialization into one successful payment', fun
 
     expect($reconciled->status)->toBe('SUCCESSFUL')
         ->and($invoice->fresh()->amount_paid)->toBe('25.00')
-        ->and($payment->fresh()->allocations)->toHaveCount(1);
+        ->and($payment->fresh()->allocations)->toHaveCount(1)
+        ->and($payment->fresh()->receipt)->toBeInstanceOf(Receipt::class);
+});
+
+it('creates an immutable receipt snapshot after successful verification', function () {
+    [, $staff, $student, $invoice] = phase3Context('P3RCP');
+    $payment = phase3PaymentService()->initialize($staff, $invoice, [
+        'amount' => '25.00',
+        'parent_email' => 'parent@example.test',
+        'parent_phone' => '08000000000',
+    ]);
+
+    $reconciled = phase3PaymentService()->verify($staff, $payment->payment_reference);
+    $receipt = $reconciled->fresh()->receipt;
+
+    expect($receipt)->toBeInstanceOf(Receipt::class)
+        ->and(Receipt::query()->where('payment_id', $payment->id)->count())->toBe(1)
+        ->and($receipt->snapshot['school']['code'])->toBe('P3RCP')
+        ->and($receipt->snapshot['student']['student_id'])->toBe($student->student_id)
+        ->and($receipt->snapshot['enrollment']['class'])->toBe('JSS 1')
+        ->and($receipt->snapshot['invoice']['invoice_number'])->toBe($invoice->invoice_number)
+        ->and($receipt->snapshot['invoice']['remaining_balance'])->toBe('75.00')
+        ->and($receipt->snapshot['payment']['amount'])->toBe('25.00')
+        ->and($receipt->snapshot['payment']['payment_source'])->toBe('FAKE')
+        ->and($receipt->snapshot['payment']['provider_reference'])->toBe($payment->provider_reference)
+        ->and($receipt->snapshot['payment']['paid_at'])->toBe($reconciled->paid_at->toISOString())
+        ->and($receipt->snapshot['allocated_items'][0]['description'])->toBe('Tuition')
+        ->and($receipt->snapshot['allocated_items'][0]['amount'])->toBe('25.00');
+
+    $originalSnapshot = $receipt->snapshot;
+    $student->first_name = 'Changed';
+    $student->save();
+    $invoice->invoice_number = 'CHANGED-INVOICE';
+    $invoice->save();
+
+    expect($receipt->fresh()->snapshot)->toBe($originalSnapshot);
+
+    $receipt->snapshot = ['changed' => true];
+
+    expect(fn () => $receipt->save())->toThrow(LogicException::class);
+    expect(fn () => $receipt->delete())->toThrow(LogicException::class)
+        ->and(Receipt::query()->whereKey($receipt->id)->exists())->toBeTrue();
+});
+
+it('does not duplicate a receipt when generation is repeated', function () {
+    [, $staff, , $invoice] = phase3Context('P3RCP2');
+    $payment = phase3PaymentService()->initialize($staff, $invoice, ['amount' => '10.00']);
+    phase3PaymentService()->verify($staff, $payment->payment_reference);
+
+    $receiptService = app(ReceiptService::class);
+    $first = $receiptService->createForSuccessfulPayment($payment->fresh());
+    $second = $receiptService->createForSuccessfulPayment($payment->fresh());
+
+    expect($second->id)->toBe($first->id)
+        ->and(Receipt::query()->where('payment_id', $payment->id)->count())->toBe(1);
+});
+
+it('requires an active transaction for internal finalized receipt creation', function () {
+    [, $staff, , $invoice] = phase3Context('P3TX');
+    $payment = phase3PaymentService()->initialize($staff, $invoice, ['amount' => '10.00']);
+    phase3PaymentService()->verify($staff, $payment->payment_reference);
+    $receiptService = app(ReceiptService::class);
+
+    expect(fn () => $receiptService->createForFinalizedPayment(
+        $payment->fresh(),
+        $invoice->fresh(),
+        $invoice->items,
+    ))->toThrow(LogicException::class, 'requires an active transaction');
+});
+
+it('rejects a mismatched payment and invoice during receipt creation', function () {
+    [, $staff, , $invoice] = phase3Context('P3MISMATCH');
+    $payment = phase3PaymentService()->initialize($staff, $invoice, ['amount' => '10.00']);
+    $payment->status = 'SUCCESSFUL';
+    $payment->paid_at = now();
+    $payment->verified_at = now();
+    $payment->save();
+    [, , , $otherInvoice] = phase3Context('P3MISMATCH2');
+
+    expect(fn () => DB::transaction(function () use ($payment, $otherInvoice): void {
+        app(ReceiptService::class)->createForFinalizedPayment(
+            $payment->fresh(),
+            $otherInvoice->fresh(),
+            $otherInvoice->items,
+        );
+    }))->toThrow(LogicException::class, 'relationships are invalid');
+
+    expect(Receipt::query()->where('payment_id', $payment->id)->exists())->toBeFalse();
+});
+
+it('refreshes stale preloaded relationships before building a receipt snapshot', function () {
+    [, $staff, $student, $invoice] = phase3Context('P3STALE');
+    $payment = phase3PaymentService()->initialize($staff, $invoice, ['amount' => '10.00']);
+    phase3PaymentService()->verify($staff, $payment->payment_reference);
+    $receiptService = app(ReceiptService::class);
+    [, , $otherStudent, $otherInvoice] = phase3Context('P3STALE2');
+    $existingReceipt = $payment->fresh()->receipt;
+    Receipt::query()->whereKey($existingReceipt->id)->delete();
+    $payment->setRelation('school', $otherInvoice->school);
+    $payment->setRelation('invoice', $otherInvoice);
+    $invoice->setRelation('school', $otherInvoice->school);
+    $invoice->setRelation('student', $otherStudent);
+    $invoice->setRelation('studentEnrollment', $otherInvoice->studentEnrollment);
+
+    $receipt = DB::transaction(function () use ($payment, $invoice, $receiptService): Receipt {
+        $lockedInvoice = $invoice->newQuery()->whereKey($invoice->id)->lockForUpdate()->firstOrFail();
+        $lockedPayment = $payment->newQuery()->whereKey($payment->id)->lockForUpdate()->firstOrFail();
+        $items = $lockedInvoice->items()->lockForUpdate()->orderBy('id')->get();
+
+        $lockedPayment->setRelation('school', $payment->school);
+        $lockedPayment->setRelation('invoice', $payment->invoice);
+        $lockedInvoice->setRelation('school', $invoice->school);
+        $lockedInvoice->setRelation('student', $invoice->student);
+        $lockedInvoice->setRelation('studentEnrollment', $invoice->studentEnrollment);
+
+        return $receiptService->createForFinalizedPayment($lockedPayment, $lockedInvoice, $items);
+    });
+
+    expect($receipt->snapshot['school']['code'])->toBe('P3STALE')
+        ->and($receipt->snapshot['student']['student_id'])->toBe($student->student_id)
+        ->and($receipt->snapshot['invoice']['invoice_number'])->toBe($invoice->invoice_number);
+});
+
+it('retries after a receipt-number unique constraint violation during insertion', function () {
+    [, $staff, , $invoice] = phase3Context('P3COL');
+    $service = phase3PaymentService();
+    $firstPayment = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $secondPayment = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $injected = false;
+    $originalDispatcher = Receipt::getEventDispatcher();
+    Receipt::setEventDispatcher(new Dispatcher(app()));
+    Receipt::creating(function (Receipt $receipt) use (&$injected, $firstPayment): void {
+        if ($injected) {
+            return;
+        }
+
+        $injected = true;
+        DB::table('receipts')->insert([
+            'school_id' => $receipt->school_id,
+            'payment_id' => $firstPayment->id,
+            'invoice_id' => $receipt->invoice_id,
+            'receipt_number' => $receipt->receipt_number,
+            'snapshot' => json_encode([]),
+            'generated_at' => now(),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+    });
+
+    try {
+        Str::createRandomStringsUsingSequence(['DUPLICATE123', 'UNIQUEVALUE1']);
+        $secondReceipt = $service->verify($staff, $secondPayment->payment_reference)->receipt;
+    } finally {
+        Str::createRandomStringsUsing(null);
+        Receipt::setEventDispatcher($originalDispatcher);
+    }
+
+    expect($injected)->toBeTrue()
+        ->and(Receipt::query()->where('payment_id', $firstPayment->id)->exists())->toBeFalse()
+        ->and(Receipt::query()
+            ->where('payment_id', $secondPayment->id)
+            ->count())->toBe(1)
+        ->and($secondReceipt->receipt_number)->toEndWith('UNIQUEVALUE1')
+        ->and($secondReceipt->receipt_number)->not->toEndWith('DUPLICATE123');
+});
+
+it('rethrows an unrelated unique receipt database error', function () {
+    [, $staff, , $invoice] = phase3Context('P3UNQ');
+    $service = phase3PaymentService();
+    $firstPayment = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $service->verify($staff, $firstPayment->payment_reference);
+    $payment = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $exception = new QueryException(
+        'testing',
+        'receipt insert',
+        [],
+        new RuntimeException('UNIQUE constraint failed: receipts.unrelated_key'),
+    );
+    $exception->errorInfo = ['23000', 19, 'UNIQUE constraint failed: receipts.unrelated_key'];
+    $originalDispatcher = Receipt::getEventDispatcher();
+    Receipt::setEventDispatcher(new Dispatcher(app()));
+    Receipt::creating(function () use ($exception): void {
+        throw $exception;
+    });
+
+    try {
+        expect(fn () => $service->verify($staff, $payment->payment_reference))
+            ->toThrow(QueryException::class);
+    } finally {
+        Receipt::setEventDispatcher($originalDispatcher);
+    }
+});
+
+it('classifies a payment receipt unique constraint from SQLite driver evidence', function () {
+    $exception = new QueryException(
+        'testing',
+        'receipt insert',
+        [],
+        new RuntimeException('UNIQUE constraint failed: receipts.payment_id'),
+    );
+    $exception->errorInfo = ['23000', 19, 'UNIQUE constraint failed: receipts.payment_id'];
+    $method = new ReflectionMethod(ReceiptService::class, 'uniqueConstraint');
+    $method->setAccessible(true);
+
+    $constraint = $method->invoke(app(ReceiptService::class), $exception);
+
+    expect($constraint)->toBe('payment_id');
+});
+
+it('preserves the final receipt-number database exception after retries are exhausted', function () {
+    [, $staff, , $invoice] = phase3Context('P3EXH');
+    $service = phase3PaymentService();
+    $firstPayment = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $service->verify($staff, $firstPayment->payment_reference);
+    $payment = $service->initialize($staff, $invoice, ['amount' => '10.00']);
+    $exception = new QueryException(
+        'testing',
+        'receipt insert',
+        [],
+        new RuntimeException('UNIQUE constraint failed: receipts.receipt_number'),
+    );
+    $exception->errorInfo = ['23000', 19, 'UNIQUE constraint failed: receipts.receipt_number'];
+    $originalDispatcher = Receipt::getEventDispatcher();
+    Receipt::setEventDispatcher(new Dispatcher(app()));
+    Receipt::creating(function () use ($exception): void {
+        throw $exception;
+    });
+
+    try {
+        expect(fn () => $service->verify($staff, $payment->payment_reference))
+            ->toThrow(QueryException::class, 'UNIQUE constraint failed: receipts.receipt_number');
+    } finally {
+        Receipt::setEventDispatcher($originalDispatcher);
+    }
+});
+
+it('does not create receipts for pending failed or indeterminate payments', function () {
+    [, $staff, , $pendingInvoice] = phase3Context('P3PEN');
+    $pending = phase3PaymentService()->initialize($staff, $pendingInvoice, ['amount' => '10.00']);
+
+    expect(Receipt::query()->where('payment_id', $pending->id)->exists())->toBeFalse();
+
+    [, $failedStaff, , $failedInvoice] = phase3Context('P3FAI');
+    $gateway = app(PaymentGateway::class);
+    $gateway->queueInitializationResult(PaymentInitializationResult::definitiveFailure('rejected'));
+    $failed = phase3PaymentService()->initialize($failedStaff, $failedInvoice, ['amount' => '10.00']);
+
+    expect(Receipt::query()->where('payment_id', $failed->id)->exists())->toBeFalse();
+
+    [, $indeterminateStaff, , $indeterminateInvoice] = phase3Context('P3IND');
+    $gateway->queueInitializationResult(PaymentInitializationResult::indeterminate('timeout'));
+    expect(fn () => phase3PaymentService()->initialize($indeterminateStaff, $indeterminateInvoice, ['amount' => '10.00']))
+        ->toThrow(PaymentGatewayException::class);
+    $indeterminate = Payment::query()->where('invoice_id', $indeterminateInvoice->id)->firstOrFail();
+
+    expect(Receipt::query()->where('payment_id', $indeterminate->id)->exists())->toBeFalse();
+});
+
+it('rejects receipt generation for an unrelated invoice', function () {
+    [, $staff, , $invoice] = phase3Context('P3REL');
+    $payment = phase3PaymentService()->initialize($staff, $invoice, ['amount' => '10.00']);
+    phase3PaymentService()->verify($staff, $payment->payment_reference);
+    [, , , $otherInvoice] = phase3Context('P3REL2');
+
+    expect(fn () => app(ReceiptService::class)->createForFinalizedPayment(
+        $payment->fresh(),
+        $otherInvoice,
+        $otherInvoice->items,
+    ))->toThrow(LogicException::class);
 });
 
 it('marks an indeterminate initialization failed only after definitive reconciliation failure', function () {
@@ -493,6 +764,32 @@ it('rolls back reconciliation finalization after financial mutations are attempt
         ->and($payment->fresh()->allocations)->toHaveCount(0)
         ->and($invoice->items()->firstOrFail()->amount_paid)->toBe($initialItemPaid)
         ->and($invoice->items()->firstOrFail()->balance)->toBe($initialItemBalance);
+});
+
+it('rolls back a receipt created during finalization when receipt persistence fails later', function () {
+    [, $staff, , $invoice] = phase3Context('P3RCP3');
+    $service = phase3PaymentService();
+    $payment = $service->initialize($staff, $invoice, ['amount' => '25.00']);
+    $originalDispatcher = Receipt::getEventDispatcher();
+    Receipt::setEventDispatcher(new Dispatcher(app()));
+    Receipt::created(function (): void {
+        throw new RuntimeException('simulated receipt persistence failure');
+    });
+
+    try {
+        expect(fn () => $service->verify($staff, $payment->payment_reference))
+            ->toThrow(RuntimeException::class);
+    } finally {
+        Receipt::setEventDispatcher($originalDispatcher);
+    }
+
+    expect($payment->fresh()->status)->toBe('PENDING')
+        ->and($payment->fresh()->allocations)->toHaveCount(0)
+        ->and($payment->fresh()->receipt)->toBeNull()
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00')
+        ->and($invoice->fresh()->balance)->toBe('100.00')
+        ->and($invoice->items()->firstOrFail()->amount_paid)->toBe('0.00')
+        ->and($invoice->items()->firstOrFail()->balance)->toBe('100.00');
 });
 
 it('rejects reconciliation inside a caller-owned transaction before contacting the gateway', function () {

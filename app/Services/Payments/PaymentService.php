@@ -15,6 +15,7 @@ use App\Payments\PaymentReconciliationResult;
 use App\Payments\PaymentRetryHandle;
 use App\Payments\PaymentVerificationRequest;
 use App\Payments\PaymentVerificationResult;
+use App\Services\ReceiptService;
 use App\Services\SchoolContext;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Eloquent\Collection;
@@ -30,6 +31,7 @@ class PaymentService
     public function __construct(
         private readonly SchoolContext $schoolContext,
         private readonly PaymentGateway $gateway,
+        private readonly ReceiptService $receiptService,
     ) {}
 
     public function initialize(User $user, Invoice $invoice, array $attributes, ?PaymentRetryHandle $retryHandle = null): Payment
@@ -549,6 +551,7 @@ class PaymentService
             $this->validateInvoice($lockedInvoice, $schoolId);
 
             $this->applySuccessfulPayment($user, $lockedPayment, $lockedInvoice, $items);
+            $this->receiptService->createForFinalizedPayment($lockedPayment, $lockedInvoice, $items);
 
             return $lockedPayment->refresh();
         });

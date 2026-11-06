@@ -41,6 +41,26 @@ documents matching idempotency semantics. No scheduled reconciliation job,
 webhook, or real provider adapter exists yet; reconciliation is an explicit
 provider-neutral service operation and must not be used as a blind retry.
 
+After successful verification or reconciliation finalizes the payment and its
+allocations, the same database transaction creates one immutable receipt
+record. The receipt number and historical snapshot are generated from
+persisted school, student, enrollment, invoice, allocation, and payment data;
+the unique payment constraint makes repeated generation idempotent. Receipt
+records do not change payment or invoice financial state. Normal Eloquent
+updates and deletes are rejected to protect the record; direct query-builder
+or SQL operations can bypass model events and are not database-level
+immutability. PDF rendering, email delivery, retryable email records, and
+staff receipt access remain separate future work.
+The current local `.env` selects MySQL, while the automated payment suite
+overrides the connection to SQLite in `phpunit.xml`. MySQL, MariaDB,
+PostgreSQL, and SQL Server connections are defined in configuration, but only
+the current local MySQL configuration and the test-suite SQLite configuration
+are available here; PostgreSQL savepoint retry behavior is implementation-level
+support rather than an integration-tested guarantee. The SQLite receipt-number
+retry test creates a competing row after the pre-insert existence check to
+exercise the actual database constraint and savepoint rollback; it does not
+prove multi-worker or cross-database concurrency behavior.
+
 Initialization rejects caller-owned database transactions before creating a
 payment or calling a provider. The payment test harness rolls back
 `RefreshDatabase`'s baseline isolation transaction before each test so this
