@@ -286,6 +286,142 @@ it('creates an immutable receipt snapshot after successful verification', functi
         ->and(Receipt::query()->whereKey($receipt->id)->exists())->toBeTrue();
 });
 
+it('captures historical school branding and contact data in the receipt snapshot', function () {
+    [$school, $staff, , $invoice] = phase3Context('P3BRAND');
+    $school->update([
+        'address' => '1 School Road',
+        'phone' => '+2348000000000',
+        'email' => 'accounts@brand.test',
+        'website' => 'https://brand.test',
+        'primary_color' => '#123456',
+        'secondary_color' => '#abcdef',
+        'logo_path' => 'branding/current-logo.png',
+    ]);
+    $payment = phase3PaymentService()->initialize($staff, $invoice, ['amount' => '25.00']);
+
+    $receipt = phase3PaymentService()->verify($staff, $payment->payment_reference)->receipt;
+    $originalSchoolSnapshot = $receipt->snapshot['school'];
+
+    $school->update([
+        'name' => 'Changed School',
+        'address' => '2 New Road',
+        'phone' => '+2348111111111',
+        'email' => 'new-accounts@brand.test',
+        'website' => 'https://new-brand.test',
+        'primary_color' => '#654321',
+        'secondary_color' => '#fedcba',
+        'logo_path' => 'branding/replaced-logo.png',
+    ]);
+
+    expect($originalSchoolSnapshot)->toMatchArray([
+        'name' => 'Phase 3A School',
+        'code' => 'P3BRAND',
+        'address' => '1 School Road',
+        'phone' => '+2348000000000',
+        'email' => 'accounts@brand.test',
+        'website' => 'https://brand.test',
+        'primary_color' => '#123456',
+        'secondary_color' => '#abcdef',
+        'logo_reference' => null,
+    ])->and($receipt->fresh()->snapshot['school'])->toBe($originalSchoolSnapshot)
+        ->and($receipt->fresh()->snapshot['school']['logo_reference'])->toBeNull();
+});
+
+it('tracks PDF lifecycle independently while preserving receipt immutability', function () {
+    [, $staff, , $invoice] = phase3Context('P3PDF');
+    $payment = phase3PaymentService()->initialize($staff, $invoice, ['amount' => '25.00']);
+    $receipt = phase3PaymentService()->verify($staff, $payment->payment_reference)->receipt;
+    $originalSnapshot = $receipt->snapshot;
+    $originalGeneratedAt = $receipt->generated_at;
+
+    expect($receipt->pdf_status)->toBe(Receipt::PDF_STATUS_PENDING)
+        ->and($receipt->pdf_attempts)->toBe(0)
+        ->and($receipt->pdf_processing_started_at)->toBeNull()
+        ->and($receipt->pdf_generated_at)->toBeNull()
+        ->and($receipt->pdf_failure_reason)->toBeNull()
+        ->and($receipt->email_status)->toBeNull()
+        ->and($receipt->emailed_at)->toBeNull()
+        ->and($originalGeneratedAt)->not->toBeNull();
+
+    expect(fn () => $receipt->transitionPdfTo(Receipt::PDF_STATUS_GENERATED))
+        ->toThrow(LogicException::class);
+
+    $receipt->transitionPdfTo(Receipt::PDF_STATUS_PROCESSING);
+    $receipt->save();
+    $receipt = $receipt->fresh();
+
+    expect($receipt->pdf_attempts)->toBe(1)
+        ->and($receipt->pdf_processing_started_at)->not->toBeNull()
+        ->and($receipt->pdf_failure_reason)->toBeNull()
+        ->and($receipt->pdf_generated_at)->toBeNull();
+
+    $receipt->transitionPdfTo(Receipt::PDF_STATUS_FAILED, failureReason: " <b>Temporary\nrenderer failure</b> ");
+    $receipt->save();
+    $receipt = $receipt->fresh();
+
+    expect($receipt->pdf_processing_started_at)->toBeNull()
+        ->and($receipt->pdf_failure_reason)->toBe('Temporary renderer failure')
+        ->and($receipt->pdf_generated_at)->toBeNull();
+
+    $receipt->transitionPdfTo(Receipt::PDF_STATUS_PROCESSING);
+    $receipt->save();
+    $receipt = $receipt->fresh();
+
+    expect($receipt->pdf_attempts)->toBe(2)
+        ->and($receipt->pdf_processing_started_at)->not->toBeNull()
+        ->and($receipt->pdf_failure_reason)->toBeNull()
+        ->and($receipt->pdf_generated_at)->toBeNull();
+
+    expect(fn () => $receipt->transitionPdfTo(Receipt::PDF_STATUS_GENERATED))
+        ->toThrow(LogicException::class, 'valid receipt PDF file path');
+
+    $receipt->transitionPdfTo(
+        Receipt::PDF_STATUS_GENERATED,
+        filePath: 'receipts/'.$receipt->receipt_number.'.pdf',
+    );
+    $receipt->save();
+    $receipt = $receipt->fresh();
+
+    expect($receipt->pdf_status)->toBe(Receipt::PDF_STATUS_GENERATED)
+        ->and($receipt->pdf_generated_at)->not->toBeNull()
+        ->and($receipt->pdf_processing_started_at)->toBeNull()
+        ->and($receipt->pdf_failure_reason)->toBeNull()
+        ->and($receipt->file_path)->toBe('receipts/'.$receipt->receipt_number.'.pdf')
+        ->and($receipt->snapshot)->toBe($originalSnapshot)
+        ->and($receipt->generated_at)->toEqual($originalGeneratedAt);
+
+    expect(fn () => $receipt->transitionPdfTo(Receipt::PDF_STATUS_PROCESSING))
+        ->toThrow(LogicException::class);
+
+    expect(fn () => $receipt->transitionPdfTo(
+        Receipt::PDF_STATUS_GENERATED,
+        filePath: 'receipts/replaced.pdf',
+    ))->toThrow(LogicException::class, 'cannot be changed');
+
+    $receipt->file_path = 'receipts/replaced.pdf';
+    expect(fn () => $receipt->save())
+        ->toThrow(LogicException::class, 'Generated receipt PDFs are immutable');
+
+    $receipt = $receipt->fresh();
+    $receipt->pdf_generated_at = now()->addMinute();
+    expect(fn () => $receipt->save())
+        ->toThrow(LogicException::class, 'Generated receipt PDFs are immutable');
+
+    $receipt = $receipt->fresh();
+    $receipt->payment_id = 0;
+    $receipt->invoice_id = 0;
+    $receipt->receipt_number = 'CHANGED-RECEIPT';
+    $receipt->snapshot = ['changed' => true];
+    expect(fn () => $receipt->save())
+        ->toThrow(LogicException::class, 'Payment receipt snapshots are immutable');
+
+    $receipt = $receipt->fresh();
+    expect($receipt->payment_id)->toBe($payment->id)
+        ->and($receipt->invoice_id)->toBe($invoice->id)
+        ->and($receipt->receipt_number)->not->toBe('CHANGED-RECEIPT')
+        ->and($receipt->snapshot)->toBe($originalSnapshot);
+});
+
 it('creates one pending parent delivery after successful verification', function () {
     [$school, $staff, , $invoice] = phase3Context('P3OUTBOX');
     $school->update(['email' => 'school@example.test']);

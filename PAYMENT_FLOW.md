@@ -61,12 +61,27 @@ PROCESSING, SENT, and FAILED. Each record has a deterministic unique delivery
 key based on receipt, type, and normalized recipient; the migration uses a
 filtered unique index for SQL Server and a normal nullable unique index for
 the other configured drivers so legacy rows remain migratable.
+Receipt snapshots also preserve school contact and colour data needed for
+historical rendering. A mutable school logo path is not copied into the
+snapshot as a renderable reference; until an asset archival mechanism exists,
+PDF generation must leave `logo_reference` null because resolving the current
+path could silently use a later school-logo replacement. Historical logo asset
+archival and resolution are not implemented yet.
+Receipt-record creation remains separate from PDF generation. Receipt creation
+sets `generated_at` and leaves the PDF lifecycle at `PENDING`. PDF processing
+uses separate `PENDING`, `PROCESSING`, `GENERATED`, and `FAILED` states,
+retry metadata, and the existing private `file_path`; PDF generation and its
+failures must occur after payment commit and must never alter payment or
+invoice balances. `email_status` and `emailed_at` retain their existing
+receipt-email meanings and are not PDF status fields.
 The current local `.env` selects MySQL, while the automated payment suite
 overrides the connection to SQLite in `phpunit.xml`. MySQL, MariaDB,
-PostgreSQL, and SQL Server connections are defined in configuration, but only
-the current local MySQL configuration and the test-suite SQLite configuration
-are available here; PostgreSQL savepoint retry behavior is implementation-level
-support rather than an integration-tested guarantee. The SQLite receipt-number
+PostgreSQL, and SQL Server connections are defined in configuration. The PDF
+lifecycle migration and model behavior have been exercised only with the
+SQLite test database; MySQL is configured locally but was not used for this
+validation, and MariaDB, PostgreSQL, and SQL Server were not integration-tested.
+PostgreSQL savepoint retry behavior is implementation-level support rather than
+an integration-tested guarantee. The SQLite receipt-number
 retry test creates a competing row after the pre-insert existence check to
 exercise the actual database constraint and savepoint rollback; it does not
 prove multi-worker or cross-database concurrency behavior.

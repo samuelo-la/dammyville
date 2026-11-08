@@ -334,6 +334,13 @@ class ReceiptService
                 'id' => $payment->school_id,
                 'name' => $invoice->school->name,
                 'code' => $invoice->school->code,
+                'address' => $invoice->school->address,
+                'phone' => $invoice->school->phone,
+                'email' => $invoice->school->email,
+                'website' => $invoice->school->website,
+                'primary_color' => $invoice->school->primary_color,
+                'secondary_color' => $invoice->school->secondary_color,
+                'logo_reference' => null,
             ],
             'student' => [
                 'id' => $payment->student_id,
