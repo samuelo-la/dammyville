@@ -1,6 +1,7 @@
 <?php
 
 use App\Contracts\PaymentGateway;
+use App\Models\EmailDelivery;
 use App\Models\Payment;
 use App\Models\Receipt;
 use App\Models\School;
@@ -204,7 +205,8 @@ it('leaves explicit indeterminate initialization unresolved and refuses retry', 
 });
 
 it('reconciles an indeterminate initialization into one successful payment', function () {
-    [, $staff, , $invoice] = phase3Context('P3R');
+    [$school, $staff, , $invoice] = phase3Context('P3R');
+    $school->update(['email' => 'school@example.test']);
     $service = phase3PaymentService();
     /** @var FakePaymentGateway $gateway */
     $gateway = app(PaymentGateway::class);
@@ -213,7 +215,10 @@ it('reconciles an indeterminate initialization into one successful payment', fun
         'FAKE-RECONCILE-001',
     ));
 
-    expect(fn () => $service->initialize($staff, $invoice, ['amount' => '25.00']))
+    expect(fn () => $service->initialize($staff, $invoice, [
+        'amount' => '25.00',
+        'parent_email' => 'parent@example.test',
+    ]))
         ->toThrow(PaymentGatewayException::class);
 
     $payment = Payment::query()->where('invoice_id', $invoice->id)->firstOrFail();
@@ -229,11 +234,13 @@ it('reconciles an indeterminate initialization into one successful payment', fun
     expect($reconciled->status)->toBe('SUCCESSFUL')
         ->and($invoice->fresh()->amount_paid)->toBe('25.00')
         ->and($payment->fresh()->allocations)->toHaveCount(1)
-        ->and($payment->fresh()->receipt)->toBeInstanceOf(Receipt::class);
+        ->and($payment->fresh()->receipt)->toBeInstanceOf(Receipt::class)
+        ->and(EmailDelivery::query()->where('payment_id', $payment->id)->count())->toBe(2);
 });
 
 it('creates an immutable receipt snapshot after successful verification', function () {
-    [, $staff, $student, $invoice] = phase3Context('P3RCP');
+    [$school, $staff, $student, $invoice] = phase3Context('P3RCP');
+    $school->update(['email' => ' finance@P3.test ']);
     $payment = phase3PaymentService()->initialize($staff, $invoice, [
         'amount' => '25.00',
         'parent_email' => 'parent@example.test',
@@ -255,7 +262,14 @@ it('creates an immutable receipt snapshot after successful verification', functi
         ->and($receipt->snapshot['payment']['provider_reference'])->toBe($payment->provider_reference)
         ->and($receipt->snapshot['payment']['paid_at'])->toBe($reconciled->paid_at->toISOString())
         ->and($receipt->snapshot['allocated_items'][0]['description'])->toBe('Tuition')
-        ->and($receipt->snapshot['allocated_items'][0]['amount'])->toBe('25.00');
+        ->and($receipt->snapshot['allocated_items'][0]['amount'])->toBe('25.00')
+        ->and(EmailDelivery::query()->where('receipt_id', $receipt->id)->pluck('email_type')->all())
+        ->toEqualCanonicalizing([
+            EmailDelivery::TYPE_PARENT_RECEIPT,
+            EmailDelivery::TYPE_SCHOOL_RECEIPT,
+        ])
+        ->and(EmailDelivery::query()->where('receipt_id', $receipt->id)->pluck('recipient_email')->all())
+        ->toEqualCanonicalizing(['parent@example.test', 'finance@p3.test']);
 
     $originalSnapshot = $receipt->snapshot;
     $student->first_name = 'Changed';
@@ -272,9 +286,117 @@ it('creates an immutable receipt snapshot after successful verification', functi
         ->and(Receipt::query()->whereKey($receipt->id)->exists())->toBeTrue();
 });
 
+it('creates one pending parent delivery after successful verification', function () {
+    [$school, $staff, , $invoice] = phase3Context('P3OUTBOX');
+    $school->update(['email' => 'school@example.test']);
+    $payment = phase3PaymentService()->initialize($staff, $invoice, [
+        'amount' => '10.00',
+        'parent_email' => ' Parent@Example.Test ',
+    ]);
+
+    phase3PaymentService()->verify($staff, $payment->payment_reference);
+
+    $receipt = $payment->fresh()->receipt;
+    $delivery = EmailDelivery::query()
+        ->where('receipt_id', $receipt->id)
+        ->where('email_type', EmailDelivery::TYPE_PARENT_RECEIPT)
+        ->first();
+
+    expect($delivery)->toBeInstanceOf(EmailDelivery::class)
+        ->and($delivery->recipient_email)->toBe('parent@example.test')
+        ->and($delivery->status)->toBe(EmailDelivery::STATUS_PENDING)
+        ->and($delivery->attempts)->toBe(0)
+        ->and($delivery->delivery_key)->toBe(
+            EmailDelivery::deliveryKey($receipt->id, EmailDelivery::TYPE_PARENT_RECEIPT, 'parent@example.test'),
+        );
+});
+
+it('generates opaque deterministic delivery keys for distinct identities', function () {
+    $maximumEmail = str_repeat('a', 64).'@'
+        .str_repeat('b', 63).'.'
+        .str_repeat('c', 63).'.'
+        .str_repeat('d', 61);
+
+    $key = EmailDelivery::deliveryKey(10, EmailDelivery::TYPE_PARENT_RECEIPT, ' Parent@Example.Test ');
+
+    expect($key)->toHaveLength(64)
+        ->and($key)->toBe(
+            EmailDelivery::deliveryKey(10, EmailDelivery::TYPE_PARENT_RECEIPT, 'parent@example.test'),
+        )
+        ->and($key)->not->toBe(
+            EmailDelivery::deliveryKey(11, EmailDelivery::TYPE_PARENT_RECEIPT, 'parent@example.test'),
+        )
+        ->and($key)->not->toBe(
+            EmailDelivery::deliveryKey(10, EmailDelivery::TYPE_SCHOOL_RECEIPT, 'parent@example.test'),
+        )
+        ->and($key)->not->toBe(
+            EmailDelivery::deliveryKey(10, EmailDelivery::TYPE_PARENT_RECEIPT, 'other@example.test'),
+        )
+        ->and($key)->not->toContain('parent@example.test')
+        ->and(EmailDelivery::deliveryKey(10, EmailDelivery::TYPE_PARENT_RECEIPT, $maximumEmail))
+        ->toHaveLength(64);
+});
+
+it('stores a maximum-length valid recipient with a bounded delivery key', function () {
+    [$school, $staff, , $invoice] = phase3Context('P3MAXMAIL');
+    $school->update(['email' => null]);
+    $maximumEmail = str_repeat('a', 64).'@'
+        .str_repeat('b', 63).'.'
+        .str_repeat('c', 63).'.'
+        .str_repeat('d', 61);
+    $payment = phase3PaymentService()->initialize($staff, $invoice, [
+        'amount' => '10.00',
+        'parent_email' => $maximumEmail,
+    ]);
+
+    phase3PaymentService()->verify($staff, $payment->payment_reference);
+
+    $delivery = EmailDelivery::query()->firstOrFail();
+
+    expect($delivery->recipient_email)->toBe($maximumEmail)
+        ->and($delivery->delivery_key)->toHaveLength(64);
+});
+
+it('does not create deliveries for missing or invalid recipients', function () {
+    [$school, $staff, , $invoice] = phase3Context('P3NOEMAIL');
+    $school->update(['email' => 'not-an-email']);
+    $payment = phase3PaymentService()->initialize($staff, $invoice, ['amount' => '10.00']);
+
+    phase3PaymentService()->verify($staff, $payment->payment_reference);
+
+    expect(EmailDelivery::query()->count())->toBe(0)
+        ->and($payment->fresh()->receipt)->toBeInstanceOf(Receipt::class);
+});
+
+it('enforces unique delivery identity at the database level', function () {
+    [$school, $staff, , $invoice] = phase3Context('P3UNQDEL');
+    $payment = phase3PaymentService()->initialize($staff, $invoice, [
+        'amount' => '10.00',
+        'parent_email' => 'parent@example.test',
+    ]);
+    phase3PaymentService()->verify($staff, $payment->payment_reference);
+    $delivery = EmailDelivery::query()->firstOrFail();
+
+    expect(fn () => DB::table('email_deliveries')->insert([
+        'school_id' => $school->id,
+        'payment_id' => $payment->id,
+        'receipt_id' => $delivery->receipt_id,
+        'delivery_key' => $delivery->delivery_key,
+        'recipient_email' => $delivery->recipient_email,
+        'email_type' => $delivery->email_type,
+        'status' => EmailDelivery::STATUS_PENDING,
+        'attempts' => 0,
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]))->toThrow(QueryException::class);
+});
+
 it('does not duplicate a receipt when generation is repeated', function () {
     [, $staff, , $invoice] = phase3Context('P3RCP2');
-    $payment = phase3PaymentService()->initialize($staff, $invoice, ['amount' => '10.00']);
+    $payment = phase3PaymentService()->initialize($staff, $invoice, [
+        'amount' => '10.00',
+        'parent_email' => 'parent@example.test',
+    ]);
     phase3PaymentService()->verify($staff, $payment->payment_reference);
 
     $receiptService = app(ReceiptService::class);
@@ -282,7 +404,104 @@ it('does not duplicate a receipt when generation is repeated', function () {
     $second = $receiptService->createForSuccessfulPayment($payment->fresh());
 
     expect($second->id)->toBe($first->id)
-        ->and(Receipt::query()->where('payment_id', $payment->id)->count())->toBe(1);
+        ->and(Receipt::query()->where('payment_id', $payment->id)->count())->toBe(1)
+        ->and(EmailDelivery::query()->where('receipt_id', $first->id)->count())->toBe(1);
+});
+
+it('keeps finalization successful after a delivery unique-key race', function () {
+    [$school, $staff, , $invoice] = phase3Context('P3DELrace');
+    $payment = phase3PaymentService()->initialize($staff, $invoice, [
+        'amount' => '25.00',
+        'parent_email' => 'parent@example.test',
+    ]);
+    $injected = false;
+    $originalDispatcher = EmailDelivery::getEventDispatcher();
+    EmailDelivery::setEventDispatcher(new Dispatcher(app()));
+    EmailDelivery::creating(function (EmailDelivery $delivery) use (&$injected): void {
+        if ($injected) {
+            return;
+        }
+
+        $injected = true;
+        DB::table('email_deliveries')->insert([
+            'school_id' => $delivery->school_id,
+            'payment_id' => $delivery->payment_id,
+            'receipt_id' => $delivery->receipt_id,
+            'delivery_key' => $delivery->delivery_key,
+            'recipient_email' => $delivery->recipient_email,
+            'email_type' => $delivery->email_type,
+            'status' => EmailDelivery::STATUS_PENDING,
+            'attempts' => 0,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+    });
+
+    try {
+        $finalizedPayment = phase3PaymentService()->verify($staff, $payment->payment_reference);
+    } finally {
+        EmailDelivery::setEventDispatcher($originalDispatcher);
+    }
+
+    expect($injected)->toBeTrue()
+        ->and($finalizedPayment->status)->toBe('SUCCESSFUL')
+        ->and(EmailDelivery::query()->where('payment_id', $payment->id)->count())->toBe(1)
+        ->and($payment->fresh()->receipt)->toBeInstanceOf(Receipt::class)
+        ->and($invoice->fresh()->amount_paid)->toBe('25.00')
+        ->and($invoice->fresh()->balance)->toBe('75.00');
+});
+
+it('does not classify unrelated unique errors as delivery-key conflicts when a matching row exists', function () {
+    [, $staff, , $invoice] = phase3Context('P3DELUNREL');
+    $payment = phase3PaymentService()->initialize($staff, $invoice, [
+        'amount' => '10.00',
+        'parent_email' => 'parent@example.test',
+    ]);
+    phase3PaymentService()->verify($staff, $payment->payment_reference);
+    $delivery = EmailDelivery::query()->firstOrFail();
+    $exception = new QueryException(
+        'testing',
+        'delivery insert',
+        [],
+        new RuntimeException('UNIQUE constraint failed: email_deliveries.receipt_id'),
+    );
+    $exception->errorInfo = ['23000', 19, 'UNIQUE constraint failed: email_deliveries.receipt_id'];
+    $method = new ReflectionMethod(ReceiptService::class, 'isDeliveryKeyConstraint');
+    $method->setAccessible(true);
+
+    expect($delivery->delivery_key)->not->toBeEmpty()
+        ->and($method->invoke(app(ReceiptService::class), $exception))->toBeFalse();
+});
+
+it('recognizes SQL Server delivery-key unique constraint codes', function (int $driverCode) {
+    $exception = new QueryException(
+        'testing',
+        'delivery insert',
+        [],
+        new RuntimeException('Violation of UNIQUE KEY constraint email_deliveries_delivery_key_unique'),
+    );
+    $exception->errorInfo = ['23000', $driverCode, 'Violation of UNIQUE KEY constraint email_deliveries_delivery_key_unique'];
+    $method = new ReflectionMethod(ReceiptService::class, 'isDeliveryKeyConstraint');
+    $method->setAccessible(true);
+
+    expect($method->invoke(app(ReceiptService::class), $exception))->toBeTrue();
+})->with([
+    [2601],
+    [2627],
+]);
+
+it('does not classify other SQL Server unique constraints as delivery-key conflicts', function () {
+    $exception = new QueryException(
+        'testing',
+        'delivery insert',
+        [],
+        new RuntimeException('Violation of UNIQUE KEY constraint email_deliveries_receipt_id_unique'),
+    );
+    $exception->errorInfo = ['23000', 2627, 'Violation of UNIQUE KEY constraint email_deliveries_receipt_id_unique'];
+    $method = new ReflectionMethod(ReceiptService::class, 'isDeliveryKeyConstraint');
+    $method->setAccessible(true);
+
+    expect($method->invoke(app(ReceiptService::class), $exception))->toBeFalse();
 });
 
 it('requires an active transaction for internal finalized receipt creation', function () {
@@ -762,6 +981,7 @@ it('rolls back reconciliation finalization after financial mutations are attempt
         ->and($payment->fresh()->verified_at)->toBe($initialVerifiedAt)
         ->and($payment->fresh()->metadata)->toBe($initialMetadata)
         ->and($payment->fresh()->allocations)->toHaveCount(0)
+        ->and(EmailDelivery::query()->where('payment_id', $payment->id)->count())->toBe(0)
         ->and($invoice->items()->firstOrFail()->amount_paid)->toBe($initialItemPaid)
         ->and($invoice->items()->firstOrFail()->balance)->toBe($initialItemBalance);
 });
@@ -786,10 +1006,38 @@ it('rolls back a receipt created during finalization when receipt persistence fa
     expect($payment->fresh()->status)->toBe('PENDING')
         ->and($payment->fresh()->allocations)->toHaveCount(0)
         ->and($payment->fresh()->receipt)->toBeNull()
+        ->and(EmailDelivery::query()->where('payment_id', $payment->id)->count())->toBe(0)
         ->and($invoice->fresh()->amount_paid)->toBe('0.00')
         ->and($invoice->fresh()->balance)->toBe('100.00')
         ->and($invoice->items()->firstOrFail()->amount_paid)->toBe('0.00')
         ->and($invoice->items()->firstOrFail()->balance)->toBe('100.00');
+});
+
+it('rolls back pending delivery records when finalization fails after outbox creation', function () {
+    [$school, $staff, , $invoice] = phase3Context('P3OUTBOXRB');
+    $school->update(['email' => 'school@example.test']);
+    $payment = phase3PaymentService()->initialize($staff, $invoice, [
+        'amount' => '25.00',
+        'parent_email' => 'parent@example.test',
+    ]);
+    $service = phase3PaymentService();
+    $originalDispatcher = EmailDelivery::getEventDispatcher();
+    EmailDelivery::setEventDispatcher(new Dispatcher(app()));
+    EmailDelivery::created(function (): void {
+        throw new RuntimeException('simulated outbox persistence failure');
+    });
+
+    try {
+        expect(fn () => $service->verify($staff, $payment->payment_reference))
+            ->toThrow(RuntimeException::class, 'simulated outbox persistence failure');
+    } finally {
+        EmailDelivery::setEventDispatcher($originalDispatcher);
+    }
+
+    expect($payment->fresh()->status)->toBe('PENDING')
+        ->and($payment->fresh()->receipt)->toBeNull()
+        ->and(EmailDelivery::query()->where('payment_id', $payment->id)->count())->toBe(0)
+        ->and($invoice->fresh()->amount_paid)->toBe('0.00');
 });
 
 it('rejects reconciliation inside a caller-owned transaction before contacting the gateway', function () {

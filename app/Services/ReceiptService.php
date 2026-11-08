@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\EmailDelivery;
 use App\Models\Invoice;
 use App\Models\Payment;
 use App\Models\PaymentAllocation;
@@ -85,6 +86,8 @@ class ReceiptService
             ->first();
 
         if ($existingReceipt !== null) {
+            $this->createPendingEmailDeliveries($existingReceipt, $payment);
+
             return $existingReceipt;
         }
 
@@ -101,7 +104,7 @@ class ReceiptService
 
         for ($attempt = 0; $attempt < 3; $attempt++) {
             try {
-                return DB::transaction(function () use ($payment, $invoice, $snapshot): Receipt {
+                $receipt = DB::transaction(function () use ($payment, $invoice, $snapshot): Receipt {
                     $receipt = new Receipt;
                     $receipt->school_id = $payment->school_id;
                     $receipt->payment_id = $payment->id;
@@ -113,6 +116,10 @@ class ReceiptService
 
                     return $receipt;
                 });
+
+                $this->createPendingEmailDeliveries($receipt, $payment);
+
+                return $receipt;
             } catch (QueryException $exception) {
                 $lastException = $exception;
                 $constraint = $this->uniqueConstraint($exception);
@@ -123,6 +130,8 @@ class ReceiptService
                         ->first();
 
                     if ($existingReceipt !== null) {
+                        $this->createPendingEmailDeliveries($existingReceipt, $payment);
+
                         return $existingReceipt;
                     }
 
@@ -136,6 +145,95 @@ class ReceiptService
         }
 
         throw $lastException ?? new RuntimeException('Unable to generate a payment receipt.');
+    }
+
+    private function createPendingEmailDeliveries(Receipt $receipt, Payment $payment): void
+    {
+        $payment->loadMissing('school');
+
+        $recipients = [
+            EmailDelivery::TYPE_PARENT_RECEIPT => $payment->parent_email,
+            EmailDelivery::TYPE_SCHOOL_RECEIPT => $payment->school?->email,
+        ];
+
+        foreach ($recipients as $emailType => $recipientEmail) {
+            if (
+                ! is_string($recipientEmail)
+                || ! EmailDelivery::isValidRecipient($recipientEmail)
+            ) {
+                continue;
+            }
+
+            $normalizedRecipient = EmailDelivery::normalizeRecipient($recipientEmail);
+            $deliveryKey = EmailDelivery::deliveryKey($receipt->id, $emailType, $normalizedRecipient);
+
+            $delivery = EmailDelivery::query()
+                ->where('delivery_key', $deliveryKey)
+                ->first();
+
+            if ($delivery !== null) {
+                continue;
+            }
+
+            for ($attempt = 0; $attempt < 3; $attempt++) {
+                try {
+                    DB::transaction(function () use (
+                        $deliveryKey,
+                        $emailType,
+                        $normalizedRecipient,
+                        $payment,
+                        $receipt,
+                    ): void {
+                        $delivery = new EmailDelivery;
+                        $delivery->school_id = $payment->school_id;
+                        $delivery->payment_id = $payment->id;
+                        $delivery->receipt_id = $receipt->id;
+                        $delivery->delivery_key = $deliveryKey;
+                        $delivery->recipient_email = $normalizedRecipient;
+                        $delivery->email_type = $emailType;
+                        $delivery->status = EmailDelivery::STATUS_PENDING;
+                        $delivery->attempts = 0;
+                        $delivery->save();
+                    });
+
+                    continue 2;
+                } catch (QueryException $exception) {
+                    if (! $this->isDeliveryKeyConstraint($exception)) {
+                        throw $exception;
+                    }
+
+                    $existingDelivery = EmailDelivery::query()
+                        ->where('delivery_key', $deliveryKey)
+                        ->first();
+
+                    if ($existingDelivery !== null) {
+                        continue 2;
+                    }
+
+                    if ($attempt === 2) {
+                        throw $exception;
+                    }
+                }
+            }
+        }
+    }
+
+    private function isDeliveryKeyConstraint(QueryException $exception): bool
+    {
+        $sqlState = $exception->errorInfo[0] ?? null;
+        $driverCode = $exception->errorInfo[1] ?? null;
+        $message = strtolower((string) ($exception->errorInfo[2] ?? $exception->getMessage()));
+
+        return (
+            $driverCode === 1062
+            || $driverCode === 2601
+            || $driverCode === 2627
+            || $sqlState === '23505'
+            || ($driverCode === 19 && str_contains($message, 'unique constraint failed'))
+        ) && (
+            str_contains($message, 'email_deliveries_delivery_key_unique')
+            || str_contains($message, 'email_deliveries.delivery_key')
+        );
     }
 
     private function validateFinalizedPayment(

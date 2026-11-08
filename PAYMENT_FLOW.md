@@ -51,6 +51,16 @@ updates and deletes are rejected to protect the record; direct query-builder
 or SQL operations can bypass model events and are not database-level
 immutability. PDF rendering, email delivery, retryable email records, and
 staff receipt access remain separate future work.
+Successful finalization also creates pending parent and school email-delivery
+outbox records for valid persisted recipient addresses. These records are
+written in the same transaction as the payment, allocations, invoice updates,
+and receipt. They are not dispatched or sent during finalization; a future
+after-commit recovery process will queue them. Missing or invalid recipients
+produce no delivery record, while delivery processing states are PENDING,
+PROCESSING, SENT, and FAILED. Each record has a deterministic unique delivery
+key based on receipt, type, and normalized recipient; the migration uses a
+filtered unique index for SQL Server and a normal nullable unique index for
+the other configured drivers so legacy rows remain migratable.
 The current local `.env` selects MySQL, while the automated payment suite
 overrides the connection to SQLite in `phpunit.xml`. MySQL, MariaDB,
 PostgreSQL, and SQL Server connections are defined in configuration, but only
