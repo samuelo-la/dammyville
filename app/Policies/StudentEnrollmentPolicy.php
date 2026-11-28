@@ -9,26 +9,26 @@ class StudentEnrollmentPolicy
 {
     public function viewAny(User $user): bool
     {
-        return $user->school_id !== null;
+        return $user->isActiveStaff(...User::STAFF_ROLES);
     }
 
     public function view(User $user, StudentEnrollment $studentEnrollment): bool
     {
-        return (int) $user->school_id === (int) $studentEnrollment->school_id;
+        return $user->isActiveStaffFor($studentEnrollment, ...User::STAFF_ROLES);
     }
 
     public function create(User $user): bool
     {
-        return $user->school_id !== null;
+        return $user->isActiveStaff(User::ROLE_SCHOOL_ADMIN);
     }
 
     public function update(User $user, StudentEnrollment $studentEnrollment): bool
     {
-        return $this->view($user, $studentEnrollment);
+        return $user->isActiveStaffFor($studentEnrollment, User::ROLE_SCHOOL_ADMIN);
     }
 
     public function delete(User $user, StudentEnrollment $studentEnrollment): bool
     {
-        return $this->view($user, $studentEnrollment);
+        return $user->isActiveStaffFor($studentEnrollment, User::ROLE_SCHOOL_ADMIN);
     }
 }

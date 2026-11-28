@@ -9,26 +9,26 @@ class AcademicSessionPolicy
 {
     public function viewAny(User $user): bool
     {
-        return $user->school_id !== null;
+        return $user->isActiveStaff(...User::STAFF_ROLES);
     }
 
     public function view(User $user, AcademicSession $academicSession): bool
     {
-        return (int) $user->school_id === (int) $academicSession->school_id;
+        return $user->isActiveStaffFor($academicSession, ...User::STAFF_ROLES);
     }
 
     public function create(User $user): bool
     {
-        return $user->school_id !== null;
+        return $user->isActiveStaff(User::ROLE_SCHOOL_ADMIN);
     }
 
     public function update(User $user, AcademicSession $academicSession): bool
     {
-        return $this->view($user, $academicSession);
+        return $user->isActiveStaffFor($academicSession, User::ROLE_SCHOOL_ADMIN);
     }
 
     public function delete(User $user, AcademicSession $academicSession): bool
     {
-        return $this->view($user, $academicSession);
+        return $user->isActiveStaffFor($academicSession, User::ROLE_SCHOOL_ADMIN);
     }
 }

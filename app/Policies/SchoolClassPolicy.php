@@ -9,26 +9,26 @@ class SchoolClassPolicy
 {
     public function viewAny(User $user): bool
     {
-        return $user->school_id !== null;
+        return $user->isActiveStaff(...User::STAFF_ROLES);
     }
 
     public function view(User $user, SchoolClass $schoolClass): bool
     {
-        return (int) $user->school_id === (int) $schoolClass->school_id;
+        return $user->isActiveStaffFor($schoolClass, ...User::STAFF_ROLES);
     }
 
     public function create(User $user): bool
     {
-        return $user->school_id !== null;
+        return $user->isActiveStaff(User::ROLE_SCHOOL_ADMIN);
     }
 
     public function update(User $user, SchoolClass $schoolClass): bool
     {
-        return $this->view($user, $schoolClass);
+        return $user->isActiveStaffFor($schoolClass, User::ROLE_SCHOOL_ADMIN);
     }
 
     public function delete(User $user, SchoolClass $schoolClass): bool
     {
-        return $this->view($user, $schoolClass);
+        return $user->isActiveStaffFor($schoolClass, User::ROLE_SCHOOL_ADMIN);
     }
 }

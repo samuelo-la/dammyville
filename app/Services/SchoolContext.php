@@ -11,13 +11,25 @@ use Illuminate\Validation\ValidationException;
 
 class SchoolContext
 {
+    private const SCHOOL_STATUS_ACTIVE = 'active';
+
     public function schoolFor(User $user): School
     {
         if ($user->school_id === null) {
             throw new AuthorizationException('The user is not assigned to a school.');
         }
 
-        return $user->school()->firstOrFail();
+        if ($user->status !== User::STATUS_ACTIVE) {
+            throw new AuthorizationException('The user account is not active.');
+        }
+
+        $school = $user->school()->firstOrFail();
+
+        if ($school->status !== self::SCHOOL_STATUS_ACTIVE) {
+            throw new AuthorizationException('The school is not active.');
+        }
+
+        return $school;
     }
 
     /**

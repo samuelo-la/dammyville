@@ -9,22 +9,22 @@ class InvoicePolicy
 {
     public function viewAny(User $user): bool
     {
-        return $user->school_id !== null;
+        return $user->isActiveStaff(...User::STAFF_ROLES);
     }
 
     public function view(User $user, Invoice $invoice): bool
     {
-        return (int) $user->school_id === (int) $invoice->school_id;
+        return $user->isActiveStaffFor($invoice, ...User::STAFF_ROLES);
     }
 
     public function create(User $user): bool
     {
-        return $user->school_id !== null;
+        return $user->isActiveStaff(...User::STAFF_ROLES);
     }
 
     public function update(User $user, Invoice $invoice): bool
     {
-        return $this->view($user, $invoice);
+        return $user->isActiveStaffFor($invoice, ...User::STAFF_ROLES);
     }
 
     public function delete(User $user, Invoice $invoice): bool

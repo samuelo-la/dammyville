@@ -9,26 +9,26 @@ class TermPolicy
 {
     public function viewAny(User $user): bool
     {
-        return $user->school_id !== null;
+        return $user->isActiveStaff(...User::STAFF_ROLES);
     }
 
     public function view(User $user, Term $term): bool
     {
-        return (int) $user->school_id === (int) $term->school_id;
+        return $user->isActiveStaffFor($term, ...User::STAFF_ROLES);
     }
 
     public function create(User $user): bool
     {
-        return $user->school_id !== null;
+        return $user->isActiveStaff(User::ROLE_SCHOOL_ADMIN);
     }
 
     public function update(User $user, Term $term): bool
     {
-        return $this->view($user, $term);
+        return $user->isActiveStaffFor($term, User::ROLE_SCHOOL_ADMIN);
     }
 
     public function delete(User $user, Term $term): bool
     {
-        return $this->view($user, $term);
+        return $user->isActiveStaffFor($term, User::ROLE_SCHOOL_ADMIN);
     }
 }

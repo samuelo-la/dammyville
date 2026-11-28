@@ -39,13 +39,13 @@ class InvoiceGenerationService
                 ->where('student_enrollment_id', $lockedEnrollment->id)
                 ->where('academic_session_id', $lockedEnrollment->academic_session_id)
                 ->where('term_id', $lockedEnrollment->term_id)
-                ->whereNotIn('status', ['PAID', 'CANCELLED'])
+                ->where('status', '!=', 'CANCELLED')
                 ->lockForUpdate()
                 ->first();
 
             if ($existing !== null) {
                 throw ValidationException::withMessages([
-                    'invoice' => 'An active invoice already exists for this enrollment.',
+                    'invoice' => 'A non-cancelled invoice already exists for this enrollment.',
                 ]);
             }
 
@@ -79,6 +79,16 @@ class InvoiceGenerationService
                     || in_array($structure->id, $selectedOptionalIds, true),
             )->values();
 
+            $totalCents = $included->sum(
+                fn (FeeStructure $structure): int => $this->toCents((string) $structure->amount),
+            );
+
+            if ($included->isEmpty() || $totalCents <= 0) {
+                throw ValidationException::withMessages([
+                    'invoice' => 'No payable fees apply to this enrollment.',
+                ]);
+            }
+
             $invoice = new Invoice;
             $invoice->school_id = $school->id;
             $invoice->student_id = $lockedEnrollment->student_id;
@@ -87,9 +97,7 @@ class InvoiceGenerationService
             $invoice->term_id = $lockedEnrollment->term_id;
             $invoice->invoice_number = $this->uniqueInvoiceNumber($school->code);
             $invoice->currency = 'NGN';
-            $invoice->total_amount = $this->formatCents($included->sum(
-                fn (FeeStructure $structure): int => $this->toCents((string) $structure->amount),
-            ));
+            $invoice->total_amount = $this->formatCents($totalCents);
             $invoice->amount_paid = '0.00';
             $invoice->balance = $invoice->total_amount;
             $invoice->status = 'UNPAID';

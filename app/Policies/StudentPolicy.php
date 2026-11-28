@@ -9,22 +9,22 @@ class StudentPolicy
 {
     public function viewAny(User $user): bool
     {
-        return $user->school_id !== null;
+        return $user->isActiveStaff(...User::STAFF_ROLES);
     }
 
     public function view(User $user, Student $student): bool
     {
-        return (int) $user->school_id === (int) $student->school_id;
+        return $user->isActiveStaffFor($student, ...User::STAFF_ROLES);
     }
 
     public function create(User $user): bool
     {
-        return $user->school_id !== null;
+        return $user->isActiveStaff(User::ROLE_SCHOOL_ADMIN);
     }
 
     public function update(User $user, Student $student): bool
     {
-        return $this->view($user, $student);
+        return $user->isActiveStaffFor($student, User::ROLE_SCHOOL_ADMIN);
     }
 
     public function delete(User $user, Student $student): bool
