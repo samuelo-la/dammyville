@@ -157,6 +157,12 @@ it('rejects invalid payment amounts and overpayments', function (mixed $amount) 
 it('rejects payments for paid or cancelled invoices', function (string $status) {
     [, $staff, , $invoice] = phase3Context();
     $invoice->status = $status;
+
+    if ($status === 'PAID') {
+        $invoice->amount_paid = $invoice->total_amount;
+        $invoice->balance = '0.00';
+    }
+
     $invoice->save();
 
     expect(fn () => phase3PaymentService()->initialize($staff, $invoice, ['amount' => '10.00']))
@@ -1861,6 +1867,7 @@ it('does not allocate funds when invoice items change during provider verificati
     $gateway = app(PaymentGateway::class);
     $gateway->observeVerification(function () use ($invoice): void {
         $item = $invoice->items()->firstOrFail();
+        $item->unit_amount = '90.00';
         $item->total_amount = '90.00';
         $item->balance = '90.00';
         $item->save();
@@ -2026,6 +2033,7 @@ it('allocates across multiple invoice items without over-allocation', function (
     [, $staff, , $invoice] = phase3Context('P3B');
     $secondItem = $invoice->items()->first()->replicate();
     $secondItem->description = 'Development Levy';
+    $secondItem->unit_amount = '40.00';
     $secondItem->total_amount = '40.00';
     $secondItem->amount_paid = '0.00';
     $secondItem->balance = '40.00';
@@ -2049,8 +2057,11 @@ it('allocates across multiple invoice items without over-allocation', function (
 
 it('refuses to apply a payment when invoice and item aggregates are inconsistent', function () {
     [, $staff, , $invoice] = phase3Context('P3G');
+    // The invoice row is internally valid (passes CHECK constraints) but its
+    // aggregate disagrees with its items, which only the service can detect.
     $invoice->amount_paid = '1.00';
     $invoice->balance = '99.00';
+    $invoice->status = 'PARTIALLY_PAID';
     $invoice->save();
     $service = phase3PaymentService();
     $payment = $service->initialize($staff, $invoice->fresh(), ['amount' => '10.00', 'idempotency_key' => 'inconsistent-state-001']);
