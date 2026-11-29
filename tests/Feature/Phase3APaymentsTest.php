@@ -47,8 +47,8 @@ function phase3Context(string $code = 'P3A'): array
     config(['school.id' => $school->id]);
 
     $staff = User::factory()->make();
-    $staff->school_id = $school->id;
-    $staff->save();
+    $staff->forceFill(['school_id' => $school->id, 'role' => User::ROLE_SCHOOL_ADMIN])->save();
+    $staff->refresh();
 
     $session = app(AcademicSessionService::class)->create($staff, [
         'name' => '2026/2027',

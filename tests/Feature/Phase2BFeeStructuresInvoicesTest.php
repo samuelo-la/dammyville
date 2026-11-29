@@ -34,7 +34,7 @@ function phase2bSchool(string $name, string $code): School
 function phase2bStaff(School $school): User
 {
     $user = User::factory()->make();
-    $user->forceFill(['school_id' => $school->id])->save();
+    $user->forceFill(['school_id' => $school->id, 'role' => User::ROLE_SCHOOL_ADMIN])->save();
 
     return $user->refresh();
 }
@@ -302,6 +302,44 @@ it('prevents duplicate active invoices and permits a new invoice after cancellat
     $invoice->status = 'CANCELLED';
     $invoice->save();
     expect($service->generate($staff, $enrollment)->id)->not->toBe($invoice->id);
+});
+
+it('rejects a second invoice once the enrollment invoice is fully paid', function () {
+    $staff = phase2bStaff(phase2bSchool('Paid Invoice School', 'P2BL'));
+    [$session, $term, $schoolClass, , $enrollment] = phase2bContext($staff);
+    phase2bFeeStructure($staff, $schoolClass, $session, $term, phase2bFeeType($staff), '300.00', true);
+    $service = app(InvoiceGenerationService::class);
+    $invoice = $service->generate($staff, $enrollment);
+    $invoice->amount_paid = '300.00';
+    $invoice->balance = '0.00';
+    $invoice->status = 'PAID';
+    $invoice->save();
+
+    expect(fn () => $service->generate($staff, $enrollment))->toThrow(ValidationException::class)
+        ->and(Invoice::query()->count())->toBe(1);
+});
+
+it('rejects invoice generation when no fees apply to the enrollment', function () {
+    $staff = phase2bStaff(phase2bSchool('No Fees School', 'P2BM'));
+    [, , , , $enrollment] = phase2bContext($staff);
+
+    expect(fn () => app(InvoiceGenerationService::class)->generate($staff, $enrollment))
+        ->toThrow(ValidationException::class)
+        ->and(Invoice::query()->count())->toBe(0)
+        ->and(InvoiceItem::query()->count())->toBe(0);
+});
+
+it('rejects invoice generation when the included fees total zero', function () {
+    $staff = phase2bStaff(phase2bSchool('Zero Total School', 'P2BN'));
+    [$session, $term, $schoolClass, , $enrollment] = phase2bContext($staff);
+    phase2bFeeStructure($staff, $schoolClass, $session, $term, phase2bFeeType($staff), '0.00', true);
+    $optional = phase2bFeeStructure($staff, $schoolClass, $session, $term, phase2bFeeType($staff, 'UNIFORM'), '2500.00', false);
+
+    expect(fn () => app(InvoiceGenerationService::class)->generate($staff, $enrollment))
+        ->toThrow(ValidationException::class)
+        ->and(Invoice::query()->count())->toBe(0)
+        ->and(app(InvoiceGenerationService::class)->generate($staff, $enrollment, [$optional->id])->total_amount)
+        ->toBe('2500.00');
 });
 
 it('rejects invoice generation across schools', function () {

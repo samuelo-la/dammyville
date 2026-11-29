@@ -27,7 +27,7 @@ function phase2School(string $name, string $code): School
 function phase2Staff(School $school): User
 {
     $user = User::factory()->make();
-    $user->forceFill(['school_id' => $school->id])->save();
+    $user->forceFill(['school_id' => $school->id, 'role' => User::ROLE_SCHOOL_ADMIN])->save();
 
     return $user->refresh();
 }
